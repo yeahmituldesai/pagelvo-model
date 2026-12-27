@@ -1,0 +1,8 @@
+pymupdf>=1.26
+rapidocr>=3.10
+onnxruntime
+scikit-learn>=1.5
+numpy
+torch
+requests
+pillow

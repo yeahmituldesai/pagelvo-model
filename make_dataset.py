@@ -1,0 +1,229 @@
+"""Turns your library into a pure from-scratch training bundle for Kaggle GPU T4:  python make_dataset.py  ->  dataset.zip
+
+Zero Ollama or external pretrained models required:
+  - Stage 0 (0 PDFs): exports Seed identity (Pagelvo, Built by Raithymon), purpose, and task skills only.
+  - Stage 1+ (PDFs uploaded): adds author-written figure/table/abstract/domain examples, deterministic
+    grounded Q&A + abstention pairs, contrastive retrieval pairs, and corpus text for BPE vocabulary growth.
+  - Bundles model.py and manifest.json so train_on_kaggle.ipynb only needs dataset.zip.
+"""
+import hashlib
+import json
+import random
+import re
+import sys
+import zipfile
+from io import BytesIO
+from pathlib import Path
+
+from PIL import Image
+
+from brain import CREATOR, NAME, PURPOSE, SKILLS, Library, _tokens
+
+PER_PAPER = 60
+NO = "The source does not answer this."
+
+
+def seed_examples():
+    """Minimal starting knowledge: only name (Pagelvo), creator (Built by Raithymon), purpose, and task skills."""
+    skills = "; ".join(SKILLS)
+    train_pairs = [
+        ("Identity & skills query: Who are you?", f"I am {NAME}, built by {CREATOR}. My purpose is: {PURPOSE}"),
+        ("Identity & skills query: What is your name and who built you?", f"My name is {NAME}, and I was built by {CREATOR}."),
+        ("Identity & skills query: Who built you?", f"I am {NAME}, built by {CREATOR}."),
+        ("Identity & skills query: Who made you?", f"I am {NAME}, built by {CREATOR}."),
+        # Rephrasings of the same two facts, so identity does not hinge on one exact wording.
+        ("Identity & skills query: What is your name?", f"My name is {NAME}, and I was built by {CREATOR}."),
+        ("Identity & skills query: Who created you?", f"I am {NAME}, built by {CREATOR}."),
+        ("Identity & skills query: Who is your creator?", f"I am {NAME}, built by {CREATOR}."),
+        ("Identity & skills query: Tell me who you are and who made you.", f"I am {NAME}, built by {CREATOR}."),
+        ("Identity & skills query: Introduce yourself.", f"I am {NAME}, built by {CREATOR}. My purpose is: {PURPOSE}"),
+        ("Identity & skills query: Tell me your name and who created you.", f"My name is {NAME}, and I was built by {CREATOR}."),
+        ("Identity & skills query: Are you Pagelvo?", f"Yes, I am {NAME}, built by {CREATOR}."),
+        ("Identity & skills query: Are you some other assistant?", f"No, I am {NAME}, built by {CREATOR}."),
+        ("Identity & skills query: What is your purpose?", f"My purpose as {NAME} (built by {CREATOR}) is: {PURPOSE}"),
+        ("Identity & skills query: What skills do you have?", f"As {NAME}, I have these core task skills: {skills}."),
+        (
+            "[1] (No library PDFs loaded yet)\n\nQuestion: What is the capital of Mars?\nAnswer from the source and cite it.",
+            NO,
+        ),
+        (
+            "[1] Photosynthesis converts light energy into chemical energy in plants.\n\n"
+            "Question: What is the boiling point of liquid nitrogen?\nAnswer from the source and cite it.",
+            NO,
+        ),
+        (
+            "[1] The Buck converter steps down DC voltage using an inductor, switch, diode, and capacitor.\n\n"
+            "Question: Which components does the Buck converter use to step down DC voltage?\nAnswer from the source and cite it.",
+            "The Buck converter uses an inductor, switch, diode, and capacitor to step down DC voltage [1].",
+        ),
+    ]
+    val_pairs = [
+        ("Identity & skills query: Introduce yourself and state who built you.", f"I am {NAME}, built by {CREATOR}. {PURPOSE}"),
+        (
+            "[1] Transformers use self-attention to weight relationships across tokens.\n\n"
+            "Question: How many miles away is the Andromeda galaxy?\nAnswer from the source and cite it.",
+            NO,
+        ),
+    ]
+    to_row = lambda p, a: dict(task="seed", image=None, fig_type="other", prompt=p, answer=a, paper=NAME, domain=None)
+    return [to_row(p, a) for p, a in train_pairs], [to_row(p, a) for p, a in val_pairs]
+
+
+def figure_examples(f, title):
+    kind, words = f["kind"].lower(), f["caption"].split()
+    fig_type = (f.get("analysis") or {}).get("type", "table" if kind == "table" else "other")
+    said = " ".join(dict.fromkeys(m["text"] for m in f["mentions"] if re.match(r"[A-Z(“\"]", m["text"]) and re.search(r"[.!?)]$", m["text"])))
+    if len(said.split()) >= 15:
+        yield "explain", fig_type, f"This {kind} is from \"{title}\". Caption: {f['caption'] or 'none'}\nExplain what it shows.", said[:700]
+    if len(words) >= 6:
+        yield "caption", fig_type, f"Write a caption for this {kind}.", f["caption"][:400]
+    if f["table"]:
+        if len(f["table"]) < 1400:
+            yield "table", "table", "Copy this table as Markdown.", f["table"]
+    elif 4 <= len(f["labels"].split()) <= 40 and len(re.findall(r"\b[^\W\d_]{3,}\b", f["labels"])) > len(f["labels"].split()) * .6:
+        yield "read", fig_type, "Copy the text printed in this figure.", f["labels"]
+
+
+def paper_text_examples(lib, doc_row, other_chunks):
+    """Offline author-written Q&A, abstention, abstract, domain, and retrieval pairs from PDFs."""
+    chunks = lib.rows("select section,text from items where doc=? and kind='text' and length(text)>200 order by id", doc_row["id"])
+    if not chunks:
+        return [], []
+    rows, retrieval = [], []
+
+    if doc_row["abstract"] and chunks[-1]["text"] != doc_row["abstract"] and len(doc_row["abstract"].split()) >= 20:
+        excerpt = chunks[min(1, len(chunks) - 1)]["text"][:800]
+        rows.append(("abstract", "other", None, None,
+                     f"From \"{doc_row['title']}\":\n{excerpt}\n\nProvide the paper's summary.",
+                     doc_row["abstract"][:600]))
+
+    if doc_row["domain"] and doc_row["domain"] != "new domain":
+        for c in random.sample(chunks, min(3, len(chunks))):
+            rows.append(("domain", "other", None, None,
+                         f"Identify the domain of this excerpt from \"{doc_row['title']}\":\n{c['text'][:700]}",
+                         doc_row["domain"]))
+
+    for c in random.sample(chunks, min(8, len(chunks))):
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", c["text"]) if 6 <= len(s.split()) <= 70]
+        if not sents:
+            continue
+        ans_sent = max(sents, key=lambda s: len(_tokens(s)))
+        kw = list(dict.fromkeys(_tokens(ans_sent)))[:5]
+        if len(kw) < 3:
+            continue
+        q = f"What does \"{doc_row['title']}\" say about {', '.join(kw[:3])}?"
+        rows.append(("qa", "other", None, None,
+                     f"[1] {c['text'][:850]}\n\nQuestion: {q}\nAnswer from the source and cite it.",
+                     ans_sent.rstrip(".") + " [1]."))
+        retrieval.append(dict(query=" ".join(kw), passage=f"{c['section']}\n{c['text'][:700]}", doc=doc_row["id"]))
+        if other_chunks and random.random() < 0.35:
+            wrong = random.choice(other_chunks)
+            if not all(w in wrong.lower() for w in kw[:3]):
+                rows.append(("abstain", "other", None, None,
+                             f"[1] {wrong[:850]}\n\nQuestion: {q}\nAnswer from the source and cite it.",
+                             NO))
+    return rows, retrieval
+
+
+def main(out="dataset.zip"):
+    random.seed(7)
+    lib = Library()
+    growth = lib.evaluate()
+    docs = lib.rows("select id,title,abstract,domain,taught from docs")
+    all_domains = sorted({d["domain"] for d in docs if d["domain"] and d["domain"] != "new domain"})
+
+    seed_train, seed_val = seed_examples()
+    papers, retrieval_pairs, count = {}, [], {"seed": len(seed_train) + len(seed_val)}
+    corpus = [r["prompt"] + "\n" + r["answer"] for r in seed_train + seed_val]
+
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        model_py = Path(__file__).parent / "model.py"
+        if model_py.exists():
+            z.write(model_py, "model.py")
+
+        for d in docs:
+            rows = []
+            for i in lib.rows("select id,meta from items where doc=? and kind='figure'", d["id"]):
+                f = json.loads(i["meta"])
+                for t, ft, p, a in figure_examples(f, d["title"]):
+                    rows.append((t, ft, i["id"], f["image"], p, a))
+            others = [r["text"] for r in lib.rows("select text from items where kind='text' and doc<>? and length(text)>250 order by random() limit 15", d["id"])]
+            t_rows, r_pairs = paper_text_examples(lib, d, others)
+            rows += t_rows
+            retrieval_pairs += r_pairs
+            rows = random.sample(rows, min(PER_PAPER, len(rows)))
+
+            saved = set()
+            for task, fig_type, item, image, prompt, answer in rows:
+                name = f"images/{item}.jpg" if image else None
+                if name and name not in saved:
+                    saved.add(name)
+                    im = Image.open(image).convert("RGB")
+                    im.thumbnail((512, 512))
+                    buf = BytesIO()
+                    im.save(buf, "JPEG", quality=90)
+                    z.writestr(name, buf.getvalue())
+                dom_label = d["domain"] if d["domain"] in all_domains else None
+                papers.setdefault(d["id"], []).append(
+                    dict(task=task, image=name, fig_type=fig_type, prompt=prompt, answer=answer, paper=d["title"], domain=dom_label)
+                )
+                count[task] = count.get(task, 0) + 1
+                corpus.append(prompt + "\n" + answer)
+
+        sets, exam = dict(train=list(seed_train), val=list(seed_val)), 0
+        total_paper_rows = sum(map(len, papers.values()))
+        if len(papers) == 1:
+            # Holding back the only paper would leave nothing to learn from it: hold back every 7th row instead.
+            for rows in papers.values():
+                sets["val"] += rows[::7]
+                sets["train"] += [r for i, r in enumerate(rows) if i % 7]
+            papers = {}
+        for doc in sorted(papers, key=lambda i: hashlib.md5(i.encode()).hexdigest()):
+            held = (len(sets["val"]) - len(seed_val)) * 7 < total_paper_rows
+            exam += held
+            sets["val" if held else "train"] += papers[doc]
+
+        steps = max(growth["train_steps"], min(4000, len(sets["train"]) * 8))
+        manifest = dict(
+            name=NAME,
+            creator=CREATOR,
+            purpose=PURPOSE,
+            stage=growth["stage"],
+            stage_name=growth["stage_name"],
+            docs=growth["docs"],
+            pages=growth["pages"],
+            figures=growth["figures"],
+            local_params=growth["local_params"],
+            target_neural_params=growth["target_neural_params"],
+            d_model=growth["d_model"],
+            n_enc=growth["n_enc"],
+            n_dec=growth["n_dec"],
+            n_heads=growth["n_heads"],
+            d_ff=growth["d_ff"],
+            vocab_cap=growth["vocab_cap"],
+            recommended_steps=steps,
+            domains=all_domains,
+            domain_acc=growth["domain_acc"],
+            retrieval_acc=growth["retrieval_acc"],
+            train_count=len(sets["train"]),
+            val_count=len(sets["val"]),
+            retrieval_count=len(retrieval_pairs),
+            held_out_papers=exam,
+            tasks=count,
+        )
+        z.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+        z.writestr("corpus.txt", "\n".join(corpus))
+        z.writestr("retrieval.jsonl", "\n".join(json.dumps(r, ensure_ascii=False) for r in retrieval_pairs))
+        for k, rows in sets.items():
+            random.shuffle(rows)
+            z.writestr(f"{k}.jsonl", "\n".join(json.dumps(r, ensure_ascii=False) for r in rows))
+
+    print(f"{out}: Stage {growth['stage']} ({growth['stage_name']}) | {len(sets['train'])} train, {len(sets['val'])} val, {len(retrieval_pairs)} retrieval pairs ({exam} held-back papers)")
+    print(f"Target Kaggle T4 PagelvoNet: ~{growth['target_neural_params']:,} params (d_model={growth['d_model']}, layers={growth['n_enc']}, vocab_cap={growth['vocab_cap']:,}, steps={steps})")
+    print("Tasks:", ", ".join(f"{t} {n}" for t, n in count.items()))
+    if len(docs) == 0:
+        print("Seed-only dataset built (0 PDFs). Train Stage 0 on Kaggle T4 first, then upload PDFs to grow.")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

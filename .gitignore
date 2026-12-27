@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+library/
+*.pt
+*.zip
+training_report.json
+data_extracted/
+.venv/
+.env
+.env.*
