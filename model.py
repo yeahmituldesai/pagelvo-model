@@ -4,9 +4,10 @@ No Ollama, no external pretrained LLMs. Starts at Stage 0 (Seed, ~0.9M params) k
 its name (Pagelvo), creator (Built by Raithymon), purpose, and task skills, and progressively
 grows its vocabulary, hidden width, depth, heads, and parameters as PDFs are uploaded and evaluated.
 """
+import heapq
 import math
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -113,15 +114,27 @@ class PagelvoTokenizer:
             seq = tuple(self._encode_word(base))
             vocab_words[seq] = vocab_words.get(seq, 0) + freq
 
-        while self.vocab_size < target_vocab:
-            pairs = Counter()
-            for seq, freq in vocab_words.items():
-                for i in range(len(seq) - 1):
-                    pairs[(seq[i], seq[i + 1])] += freq
-            if not pairs:
-                break
-            (a, b), best_freq = pairs.most_common(1)[0]
-            if best_freq < 2:
+        # Running pair counts: a merge only touches the words that contain it. Rescanning everything took minutes at 20k tokens.
+        seqs, freqs = list(vocab_words), list(vocab_words.values())
+        pairs, where = Counter(), defaultdict(set)
+        for w, seq in enumerate(seqs):
+            for p in zip(seq, seq[1:]):
+                pairs[p] += freqs[w]
+                where[p].add(w)
+
+        def rank(p):
+            """Most frequent first; among equals, the pair that occurs first."""
+            first = min(where[p])
+            seq = seqs[first]
+            return -pairs[p], first, next(i for i in range(len(seq) - 1) if (seq[i], seq[i + 1]) == p)
+
+        heap = [(rank(p), p) for p in pairs]
+        heapq.heapify(heap)
+        while self.vocab_size < target_vocab and heap:
+            key, (a, b) = heapq.heappop(heap)
+            if not where[(a, b)] or key != rank((a, b)):
+                continue        # outdated: the current entry of this pair is elsewhere in the heap
+            if -key[0] < 2:
                 break
             new_id = self.vocab_size
             self.merges.append((a, b))
@@ -129,21 +142,28 @@ class PagelvoTokenizer:
             self.id_to_bytes[new_id] = self.id_to_bytes[a] + self.id_to_bytes[b]
             self.vocab_size += 1
 
-            updated = {}
-            for seq, freq in vocab_words.items():
-                if len(seq) >= 2 and a in seq and b in seq:
-                    out = []
-                    i = 0
-                    while i < len(seq):
-                        if i < len(seq) - 1 and seq[i] == a and seq[i + 1] == b:
-                            out.append(new_id)
-                            i += 2
-                        else:
-                            out.append(seq[i])
-                            i += 1
-                    seq = tuple(out)
-                updated[seq] = updated.get(seq, 0) + freq
-            vocab_words = updated
+            touched = set()
+            for w in list(where[(a, b)]):
+                seq, out, i = seqs[w], [], 0
+                while i < len(seq):
+                    if i < len(seq) - 1 and seq[i] == a and seq[i + 1] == b:
+                        out.append(new_id)
+                        i += 2
+                    else:
+                        out.append(seq[i])
+                        i += 1
+                for p in zip(seq, seq[1:]):
+                    pairs[p] -= freqs[w]
+                    where[p].discard(w)
+                    touched.add(p)
+                seqs[w] = tuple(out)
+                for p in zip(out, out[1:]):
+                    pairs[p] += freqs[w]
+                    where[p].add(w)
+                    touched.add(p)
+            for p in touched:
+                if where[p]:
+                    heapq.heappush(heap, (rank(p), p))
         return self
 
     def encode(self, text, max_len=None):

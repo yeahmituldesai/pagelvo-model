@@ -27,7 +27,7 @@ import numpy as np
 import domain as dom
 import model as mdl
 import scraper
-from reader import read_pdf
+from reader import limit_ocr_threads, read_pdf
 
 NAME = "Pagelvo"
 CREATOR = "Raithymon"
@@ -112,6 +112,10 @@ class NeuralBrain:
 
     def can_chat(self):
         return self.engine is not None
+
+    def can_study(self):
+        """A Stage 0 checkpoint has never seen a figure: it calls every one a table and answers with its own name."""
+        return self.can_chat() and (self.info()["stage"] or 0) >= 1
 
     def can_embed(self):
         return self.engine is not None
@@ -286,12 +290,16 @@ class Library:
             tell(f"Extracted {len(queries)} paper queries/links from {target_path.name}")
         else:
             queries = [str(target)]
+        paper_list = target_path.is_file()
 
         pdf_dir = self.home / "web_pdfs"
-        web_docs, pdfs_learned, figures_extracted = 0, 0, 0
+        web_docs, pdfs_learned, figures_extracted, missing = 0, 0, 0, []
+        known = [d["title"] for d in self.rows("select title from docs")]
         for q in queries:
             if pdfs_learned >= max_pdfs:
                 break
+            if paper_list and any(scraper.same_title(q, t) for t in known):
+                continue  # already learned: no download, no Apify credit
             direct_links = scraper.extract_pdf_links(q, source_url=q if q.startswith(("http://", "https://")) else None)
             if not direct_links and not q.startswith(("http://", "https://")):
                 direct_links = scraper.find_paper_pdfs(q)
@@ -362,7 +370,10 @@ class Library:
                     break
                 if got_pdf:
                     break
-            if not got_pdf:
+            if not got_pdf and paper_list:
+                missing.append(q)  # a web page about a paper is not the paper
+                tell(f"[MISSING] No open PDF found: {q}")
+            elif not got_pdf:
                 for p in pages:
                     if any(h in p["url"].lower() for h in scraper.SOCIAL_HOSTS):
                         continue
@@ -381,7 +392,7 @@ class Library:
                         break
 
         figures_studied = 0
-        if self.brain.can_chat():
+        if self.brain.can_study():
             figures_studied = self.study(tell=lambda i, n, t: tell(f"[Study {i + 1}/{n}] {t}"))
         self.index()
         self.train_domains()
@@ -392,6 +403,7 @@ class Library:
             pdfs_learned=pdfs_learned,
             figures_extracted=figures_extracted,
             figures_studied=figures_studied,
+            missing=missing,
             growth=growth,
         )
 
@@ -413,6 +425,8 @@ class Library:
         """PagelvoNet's vision head studies every diagram not yet analysed."""
         if not self.brain.can_chat():
             raise RuntimeError("No trained Pagelvo checkpoint found (pagelvo_model.pt). Run make_dataset.py and train_on_kaggle.ipynb on Kaggle T4 first.")
+        if not self.brain.can_study():
+            raise RuntimeError("This checkpoint is Stage 0 and was never trained on figures. Grow it with train.py on a dataset with PDFs first.")
         todo = [r for r in self.rows("select i.id,i.image,i.meta,i.doc,d.title from items i join docs d on d.id=i.doc where kind='figure'" + (" and doc=?" if doc else ""), *([doc] if doc else []))
                 if "analysis" not in json.loads(r["meta"])][:limit]
         for n, r in enumerate(todo):
@@ -765,7 +779,9 @@ def learn_files(lib, files, tell=print):
     """files: [(path, domain or None)]. PDFs are read in parallel, one per processor pair, then stored one by one."""
     known = {d["id"] for d in lib.rows("select id from docs")}
     jobs, n = {}, 0
-    with ProcessPoolExecutor(max(1, min(6, (os.cpu_count() or 2) // 2, len(files)))) as pool:
+    cores = os.cpu_count() or 2
+    workers = max(1, min(6, cores // 2, len(files)))
+    with ProcessPoolExecutor(workers, initializer=limit_ocr_threads, initargs=(max(1, min(4, cores // workers)),)) as pool:
         for path, label in files:
             doc = file_id(path)
             jobs[pool.submit(int) if doc in known else pool.submit(read_pdf, str(path), str(lib.home / "figures" / doc))] = (path, label)

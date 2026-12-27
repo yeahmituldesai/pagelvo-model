@@ -19,6 +19,12 @@ KNOWN_HEAD = re.compile(
 REFS = re.compile(r"^(?:\W|\d|[IVX]+\.)*\s*(references|bibliography|works cited|literature cited)\W*$", re.I)
 CHUNK = 1100          # characters per text chunk
 _ocr = None
+OCR_THREADS = 4     # one thread per core in every worker of learn_files made parallel OCR four times slower
+
+
+def limit_ocr_threads(n):
+    global OCR_THREADS
+    OCR_THREADS = n
 
 
 def ocr_lines(png: bytes):
@@ -28,7 +34,8 @@ def ocr_lines(png: bytes):
         try:
             from rapidocr import RapidOCR
             _ocr = RapidOCR(params={"Global.log_level": "critical", "Global.use_cls": False, "Rec.rec_batch_num": 1,
-                                    "Det.limit_type": "max", "Det.limit_side_len": 1280})   # twice as fast, same text
+                                    "Det.limit_type": "max", "Det.limit_side_len": 1280,
+                                    "EngineConfig.onnxruntime.intra_op_num_threads": OCR_THREADS})   # twice as fast, same text
         except ImportError:
             _ocr = False
     if not _ocr:

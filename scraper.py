@@ -91,8 +91,31 @@ def clean_paper_title(query):
     return re.sub(r"\s*\((?:19|20)\d{2}(?:/(?:19|20)\d{2})?\)\s*$", "", query).strip()
 
 
+def _title_words(s):
+    """Normalised title words, with the usual abbreviations written out so 'RLHF' equals its long form."""
+    s = s.lower()
+    for short, full in (("llms?", "large language models"), ("rlhf", "reinforcement learning from human feedback"), ("mcp", "model context protocol")):
+        s = re.sub(rf"\b{short}\b", full, s)
+    return [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z0-9]+", s)]
+
+
+def same_title(query, title):
+    """True when title is the paper asked for: the same words in the same order, optionally followed by a subtitle.
+
+    Word overlap alone is not enough: 'The Security of Machine Learning' is not 'Security and Machine Learning in the Real World'.
+    """
+    q, t = _title_words(clean_paper_title(query)), _title_words(title)
+    if not q or not t:
+        return False
+    head = _title_words(re.split(r":|\s[-–—]\s", title)[0])
+    # A list may cut a title short: at its colon (HarmBench), or later when the query already has a colon of its own.
+    return q == t or q == head or (":" in query and t[:len(q)] == q)
+
+
 def title_matches(query, text, strict=False):
-    """True when distinctive words from the paper title appear in text."""
+    """True when distinctive words from the paper title appear in text. strict compares two titles."""
+    if strict:
+        return same_title(query, text)
     stop = {"a", "an", "and", "the", "of", "in", "on", "to", "for", "with", "from", "by", "as", "at", "be", "can", "ai", "ml", "llm", "llms"}
     clean_q = clean_paper_title(query).lower()
     words = [w for w in re.findall(r"[a-z0-9]{3,}", clean_q) if w not in stop]
@@ -102,17 +125,10 @@ def title_matches(query, text, strict=False):
         return True
     hay = (text or "").lower()
     hits = sum(w in hay for w in words)
-    ratio = 0.8 if strict else 0.6
-    if hits < max(1, min(len(words), round(len(words) * ratio))):
-        return False
-    if strict:
-        cand_words = [w for w in re.findall(r"[a-z0-9]{3,}", hay) if w not in stop]
-        if cand_words and len(set(words)) / max(1, len(set(cand_words))) < 0.5:
-            return False
-    return True
+    return hits >= max(1, min(len(words), round(len(words) * 0.6)))
 
 
-def find_paper_pdfs(query, max_results=3):
+def find_paper_pdfs(query, max_results=10):
     """Fast academic PDF discovery via arXiv API and OpenAlex before falling back to Apify."""
     import xml.etree.ElementTree as ET
 
@@ -130,7 +146,9 @@ def find_paper_pdfs(query, max_results=3):
                 for e in root.findall("{http://www.w3.org/2005/Atom}entry"):
                     t = (e.findtext("{http://www.w3.org/2005/Atom}title") or "").strip().replace("\n", " ")
                     eid = (e.findtext("{http://www.w3.org/2005/Atom}id") or "").strip()
-                    if eid and title_matches(query, t, strict=True):
+                    posted = int((e.findtext("{http://www.w3.org/2005/Atom}published") or "0")[:4])
+                    year_ok = year is None or not posted or abs(posted - year) <= 2
+                    if eid and year_ok and title_matches(query, t, strict=True):
                         urls.append(eid.replace("/abs/", "/pdf/") + ".pdf")
         except Exception:
             pass
@@ -204,14 +222,16 @@ def extract_paper_queries_from_pdf(pdf_path):
                 urls.extend(re.findall(r"https?://[^\s)\"'>]+", txt))
 
     body_sz = sizes.most_common(1)[0][0] if sizes else 12.0
+    marker = r"^\s*(?:\[\d+\]|\d+[.)]|[-*•])\s*"
     titles = []
     for sz, raw in lines:
         if sz > body_sz + 1.5:
             continue
-        line = re.sub(r"^\s*(?:\[\d+\]|\d+[.)]|[-*•])\s*", "", raw).strip()
+        line = re.sub(marker, "", raw).strip()
         if not line or line.startswith("http") or len(line) > 220 or re.search(r"\b(timeline|table of contents)\b", line, re.I):
             continue
-        if len(re.findall(r"[A-Za-z]{2,}", line)) >= 3:
+        # A numbered or bulleted line is an entry even when the title is one word, like "30. HarmBench (2024)".
+        if len(re.findall(r"[A-Za-z]{2,}", line)) >= (1 if re.match(marker, raw) else 3):
             titles.append(line)
     return list(dict.fromkeys(urls + titles))
 

@@ -2,13 +2,17 @@
 gradually grows its vocabulary and classifier capacity as PDFs are uploaded and evaluated,
 recognises the domain of a new PDF from its content alone, and says "new domain" when nothing fits.
 """
+import os
+import warnings
 from collections import Counter
 
 import numpy as np
+from joblib import Parallel, delayed
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import silhouette_score
+from threadpoolctl import threadpool_limits
 
 NEW = "new domain"
 BASE_WORDS = dict(stop_words="english", sublinear_tf=True, token_pattern=r"(?u)\b[^\W_]{3,}\b")
@@ -34,6 +38,13 @@ def _tier_for(n_papers, n_chunks):
         if n_papers >= mp and n_chunks >= mc:
             idx = i
     return idx
+
+
+def _held_out(docs, i, max_features, ngram_range, c):
+    """Hide paper i, learn from all the others, and say which domain it would get."""
+    m = DomainModel()._fit(docs[:i] + docs[i + 1:], max_features=max_features, ngram_range=ngram_range, c=c)
+    p, ratio, _ = m._score(docs[i][1])
+    return i, m.clf.classes_[p.argmax()], ratio
 
 
 class DomainModel:
@@ -66,7 +77,10 @@ class DomainModel:
             **BASE_WORDS,
         )
         M = self.vec.fit_transform(X)
-        self.clf = LogisticRegression(C=c, max_iter=2000).fit(M, y, sample_weight=w)
+        with threadpool_limits(1):      # these matrices are small: sharing them between cores is six times slower
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)      # scikit-learn 1.10 renames C; older versions need it
+                self.clf = LogisticRegression(C=c, max_iter=2000).fit(M, y, sample_weight=w)
         cen = np.vstack([np.asarray(M[y == cls].multiply(w[y == cls][:, None]).sum(0)) for cls in self.clf.classes_])
         self.centres = cen / (np.linalg.norm(cen, axis=1, keepdims=True) + 1e-9)
         return self
@@ -103,10 +117,9 @@ class DomainModel:
         per = Counter(d for d, _ in docs)
         right, wrong, ratios = 0, [], []
         testable = [i for i, (d, _) in enumerate(docs) if per[d] > 1]
-        for i in testable if len(testable) <= 80 else testable[::len(testable) // 80 + 1]:
-            m = DomainModel()._fit(docs[:i] + docs[i + 1:], max_features=max_f, ngram_range=ngrams, c=c)
-            p, ratio, _ = m._score(docs[i][1])
-            guess = m.clf.classes_[p.argmax()]
+        folds = testable if len(testable) <= 80 else testable[::len(testable) // 80 + 1]
+        jobs = min(8, max(1, (os.cpu_count() or 2) // 2)) if len(folds) >= 12 else 1
+        for i, guess, ratio in Parallel(n_jobs=jobs)(delayed(_held_out)(docs, i, max_f, ngrams, c) for i in folds):
             if guess == docs[i][0]:
                 right += 1
                 ratios.append(ratio)
