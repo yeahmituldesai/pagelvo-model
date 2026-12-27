@@ -57,7 +57,16 @@ python make_dataset.py
 python train.py --data dataset.zip --resume pagelvo_model.pt --out pagelvo_model.pt
 ```
 
-`train.py` loads the previous `pagelvo_model.pt`, expands the BPE tokenizer without shifting old token IDs, widens/deepens `PagelvoNet` via `grow_from()`, replays seed identity rows in every batch, and evaluates before vs. after on held-back rows + identity retention (four phrasings, three never trained on). On `GATE: HOLD`, a checkpoint you resumed from is never overwritten: the new one is saved next to it as `pagelvo_model.hold.pt`.
+`train.py` loads the previous `pagelvo_model.pt`, expands the BPE tokenizer without shifting old token IDs, widens/deepens `PagelvoNet` via `grow_from()`, replays seed identity rows and freshly paired answerable/unanswerable questions in every batch, and evaluates before vs. after on held-back rows. On `GATE: HOLD`, a checkpoint you resumed from is never overwritten: the new one is saved next to it as `pagelvo_model.hold.pt`.
+
+`GATE: PROMOTE` requires all of these, and `HOLD` names the ones that failed:
+
+- the overall exam score is not worse than before
+- `identity_ok` = 1.0: four questions must each name Pagelvo and Raithymon (three are never trained on)
+- `refused_ok` >= 0.8: unanswerable exam questions are refused
+- `answered_ok` >= 0.8: answerable ones are not refused
+
+`pdfs/` is gitignored so private PDFs never reach GitHub. On Kaggle, attach them as a dataset containing a `pdfs/` folder.
 
 ### 4. Query & Study Diagrams Locally
 Place `pagelvo_model.pt` in `library/pagelvo_model.pt` (or project root):

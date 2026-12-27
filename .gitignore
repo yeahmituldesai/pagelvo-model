@@ -8,3 +8,4 @@ data_extracted/
 .venv/
 .env
 .env.*
+pdfs/

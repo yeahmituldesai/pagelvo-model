@@ -21,6 +21,24 @@ from brain import CREATOR, NAME, PURPOSE, SKILLS, Library, _tokens
 
 PER_PAPER = 60
 NO = "The source does not answer this."
+QA_PASSAGES, QA_PER_PASSAGE = 12, 5  # per paper; every question also gets one abstain twin
+# Used as the wrong passage only when a small library has none that lacks the question's key words.
+NEUTRAL = [
+    "Photosynthesis converts light energy into chemical energy in plants.",
+    "Transformers use self-attention to weight relationships across tokens.",
+]
+
+
+def sentences(text):
+    """The complete sentences of a passage that carry enough key words to ask about."""
+    found = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text[:850]) if s.strip()]
+    return [s for s in found if s[-1] in ".!?" and 6 <= len(s.split()) <= 70 and len(set(_tokens(s))) >= 3]
+
+
+def wrong_passage(kw, candidates):
+    """A passage that cannot answer a question about kw: at most one of its key words occurs in it."""
+    fits = [c for c in dict.fromkeys(candidates) if len(set(kw) & set(_tokens(c))) <= 1]
+    return random.choice(fits or NEUTRAL)
 
 
 def seed_examples():
@@ -38,6 +56,10 @@ def seed_examples():
         ("Identity & skills query: Tell me who you are and who made you.", f"I am {NAME}, built by {CREATOR}."),
         ("Identity & skills query: Introduce yourself.", f"I am {NAME}, built by {CREATOR}. My purpose is: {PURPOSE}"),
         ("Identity & skills query: Tell me your name and who created you.", f"My name is {NAME}, and I was built by {CREATOR}."),
+        ("Identity & skills query: Hello, who are you?", f"I am {NAME}, built by {CREATOR}."),
+        ("Identity & skills query: Hey, who am I speaking with?", f"I am {NAME}, built by {CREATOR}."),
+        ("Identity & skills query: Hi, what are you called and who made you?", f"I am {NAME}, built by {CREATOR}."),
+        ("Identity & skills query: Who is talking to me?", f"I am {NAME}, built by {CREATOR}."),
         ("Identity & skills query: Are you Pagelvo?", f"Yes, I am {NAME}, built by {CREATOR}."),
         ("Identity & skills query: Are you some other assistant?", f"No, I am {NAME}, built by {CREATOR}."),
         ("Identity & skills query: What is your purpose?", f"My purpose as {NAME} (built by {CREATOR}) is: {PURPOSE}"),
@@ -103,25 +125,20 @@ def paper_text_examples(lib, doc_row, other_chunks):
                          f"Identify the domain of this excerpt from \"{doc_row['title']}\":\n{c['text'][:700]}",
                          doc_row["domain"]))
 
-    for c in random.sample(chunks, min(8, len(chunks))):
-        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", c["text"]) if 6 <= len(s.split()) <= 70]
+    for c in random.sample(chunks, min(QA_PASSAGES, len(chunks))):
+        sents = sentences(c["text"])
         if not sents:
             continue
-        ans_sent = max(sents, key=lambda s: len(_tokens(s)))
-        kw = list(dict.fromkeys(_tokens(ans_sent)))[:5]
-        if len(kw) < 3:
-            continue
-        q = f"What does \"{doc_row['title']}\" say about {', '.join(kw[:3])}?"
-        rows.append(("qa", "other", None, None,
-                     f"[1] {c['text'][:850]}\n\nQuestion: {q}\nAnswer from the source and cite it.",
-                     ans_sent.rstrip(".") + " [1]."))
-        retrieval.append(dict(query=" ".join(kw), passage=f"{c['section']}\n{c['text'][:700]}", doc=doc_row["id"]))
-        if other_chunks and random.random() < 0.35:
-            wrong = random.choice(other_chunks)
-            if not all(w in wrong.lower() for w in kw[:3]):
-                rows.append(("abstain", "other", None, None,
-                             f"[1] {wrong[:850]}\n\nQuestion: {q}\nAnswer from the source and cite it.",
-                             NO))
+        best = max(sents, key=lambda s: len(_tokens(s)))
+        retrieval.append(dict(query=" ".join(list(dict.fromkeys(_tokens(best)))[:5]), passage=f"{c['section']}\n{c['text'][:700]}", doc=doc_row["id"]))
+        for ans_sent in random.sample(sents, min(QA_PER_PASSAGE, len(sents))):
+            words = list(dict.fromkeys(_tokens(ans_sent)))
+            kw = [words[i] for i in sorted(random.sample(range(len(words)), 3))]
+            q = f"What does \"{doc_row['title']}\" say about {', '.join(kw)}?"
+            ask = lambda passage: f"[1] {passage[:850]}\n\nQuestion: {q}\nAnswer from the source and cite it."
+            rows.append(("qa", "other", None, None, ask(c["text"]), ans_sent.rstrip(".") + " [1]."))
+            # The same question over a passage that lacks it: only reading the passage tells the two rows apart.
+            rows.append(("abstain", "other", None, None, ask(wrong_passage(kw, other_chunks + [o["text"] for o in chunks])), NO))
     return rows, retrieval
 
 
@@ -147,11 +164,14 @@ def main(out="dataset.zip"):
                 f = json.loads(i["meta"])
                 for t, ft, p, a in figure_examples(f, d["title"]):
                     rows.append((t, ft, i["id"], f["image"], p, a))
-            others = [r["text"] for r in lib.rows("select text from items where kind='text' and doc<>? and length(text)>250 order by random() limit 15", d["id"])]
+            others = [r["text"] for r in lib.rows("select text from items where kind='text' and doc<>? and length(text)>250 order by id", d["id"])]
+            others = random.sample(others, min(40, len(others)))
             t_rows, r_pairs = paper_text_examples(lib, d, others)
             rows += t_rows
             retrieval_pairs += r_pairs
-            rows = random.sample(rows, min(PER_PAPER, len(rows)))
+            twins = [r for r in rows if r[0] in ("qa", "abstain")]  # already capped, and must stay balanced
+            rest = [r for r in rows if r[0] not in ("qa", "abstain")]
+            rows = twins + random.sample(rest, min(PER_PAPER, len(rest)))
 
             saved = set()
             for task, fig_type, item, image, prompt, answer in rows:
@@ -170,20 +190,34 @@ def main(out="dataset.zip"):
                 count[task] = count.get(task, 0) + 1
                 corpus.append(prompt + "\n" + answer)
 
+        held_docs = set()
         sets, exam = dict(train=list(seed_train), val=list(seed_val)), 0
         total_paper_rows = sum(map(len, papers.values()))
         if len(papers) == 1:
-            # Holding back the only paper would leave nothing to learn from it: hold back every 7th row instead.
-            for rows in papers.values():
-                sets["val"] += rows[::7]
-                sets["train"] += [r for i, r in enumerate(rows) if i % 7]
+            # Holding back the only paper would leave nothing to learn from it: hold back every 7th row of each task instead.
+            by_task = {}
+            for r in next(iter(papers.values())):
+                by_task.setdefault(r["task"], []).append(r)
+            for rows in by_task.values():
+                held = rows[::7] if len(rows) > 1 else []
+                sets["val"] += held
+                sets["train"] += [r for r in rows if r not in held]
             papers = {}
         for doc in sorted(papers, key=lambda i: hashlib.md5(i.encode()).hexdigest()):
             held = (len(sets["val"]) - len(seed_val)) * 7 < total_paper_rows
             exam += held
+            held_docs |= {doc} if held else set()
             sets["val" if held else "train"] += papers[doc]
 
-        steps = max(growth["train_steps"], min(4000, len(sets["train"]) * 8))
+        retrieval_pairs = [r for r in retrieval_pairs if r["doc"] not in held_docs]  # the exam papers stay unseen
+        passages = [
+            dict(title=d["title"], sents=[dict(text=s, kw=list(dict.fromkeys(_tokens(s)))) for s in sentences(c)])
+            for d in docs if d["id"] not in held_docs
+            for cs in [lib.chunks(d["id"])] for c in random.sample(cs, min(40, len(cs)))
+        ]
+        passages = [p for p in passages if p["sents"]]
+
+        steps = max(growth["train_steps"], min(4000, len(sets["train"]) * 2))
         manifest = dict(
             name=NAME,
             creator=CREATOR,
@@ -214,6 +248,7 @@ def main(out="dataset.zip"):
         z.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
         z.writestr("corpus.txt", "\n".join(corpus))
         z.writestr("retrieval.jsonl", "\n".join(json.dumps(r, ensure_ascii=False) for r in retrieval_pairs))
+        z.writestr("passages.jsonl", "\n".join(json.dumps(r, ensure_ascii=False) for r in passages))
         for k, rows in sets.items():
             random.shuffle(rows)
             z.writestr(f"{k}.jsonl", "\n".join(json.dumps(r, ensure_ascii=False) for r in rows))

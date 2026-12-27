@@ -69,10 +69,10 @@ def estimate_neural_params(cfg, vocab_size=None):
     v = vocab_size or cfg["vocab_cap"]
     mid = max(32, d // 2)
     vision = (3 * mid * 16 + mid) + (mid * d * 16 + d) + 64 * d
-    emb = v * d + (cfg["max_len"] + 8) * d
+    emb = v * d + (cfg["max_len"] + 8) * d + 4 * d
     enc_blk = 2 * d + (4 * d * d) + 2 * d + (d * cfg["d_ff"] + cfg["d_ff"]) + (cfg["d_ff"] * d + d)
-    dec_blk = 3 * d + (8 * d * d) + 2 * d + (d * cfg["d_ff"] + cfg["d_ff"]) + (cfg["d_ff"] * d + d)
-    heads = (2 * d + 2 * d) + (v * d) + (3 * d + 1) + (d * cfg["num_fig_types"] + cfg["num_fig_types"]) + (d * 2 + 2)
+    dec_blk = 4 * d + (8 * d * d) + 2 * d + (d * cfg["d_ff"] + cfg["d_ff"]) + (cfg["d_ff"] * d + d)
+    heads = (2 * d + 2 * d) + (v * d) + (3 * d + 1) + (d * cfg["num_fig_types"] + cfg["num_fig_types"]) + (d * 2 + 2) + (d + 1)
     return vision + emb + cfg["n_enc"] * enc_blk + cfg["n_dec"] * dec_blk + heads
 
 
@@ -88,8 +88,15 @@ class NeuralBrain:
 
     def reload(self):
         self.ckpt_path = mdl.find_checkpoint(self.home)
+        self.engine = None
         if self.ckpt_path and mdl.HAS_TORCH:
-            self.engine = mdl.PagelvoEngine(self.ckpt_path)
+            try:
+                self.engine = mdl.PagelvoEngine(self.ckpt_path)
+            except (RuntimeError, KeyError) as e:
+                if "state_dict" not in str(e):
+                    raise
+                print(f"Ignoring {self.ckpt_path}: it was trained with an older model.py. Retrain it with train.py.", file=sys.stderr)
+        if self.engine:
             stage = self.engine.meta.get("stage", self.engine.model.cfg.get("stage", 0))
             self.embedder = f"pagelvo-s{stage}-p{self.engine.param_count()}"
         else:

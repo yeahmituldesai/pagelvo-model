@@ -38,6 +38,9 @@ MODEL_STAGES = [
 
 SPECIAL_TOKENS = ["<pad>", "<bos>", "<eos>", "<cls>", "<sep>"]
 PAD_ID, BOS_ID, EOS_ID, CLS_ID, SEP_ID = 0, 1, 2, 3, 4
+# Words keep their leading space and never their punctuation, so "drought" is the same tokens in "under drought when" and
+# in "drought?". The model can only look a question's words up in a passage if both are spelled with the same ids.
+WORD_RE = re.compile(r" ?\w+| ?[^\w\s]+|\s+")
 
 
 def stage_config(stage_idx):
@@ -67,6 +70,7 @@ class PagelvoTokenizer:
         self._build_tables()
 
     def _build_tables(self):
+        self._word_cache = {}
         self.id_to_bytes = {i: tok.encode("utf-8") for i, tok in enumerate(SPECIAL_TOKENS)}
         for b in range(256):
             self.id_to_bytes[len(SPECIAL_TOKENS) + b] = bytes([b])
@@ -97,9 +101,10 @@ class PagelvoTokenizer:
         """Learn additional BPE merges from texts up to target_vocab while keeping all existing token IDs fixed."""
         if self.vocab_size >= target_vocab:
             return self
+        self._word_cache = {}
         words = Counter()
         for t in texts:
-            for chunk in re.findall(r"\S+\s*", t):
+            for chunk in WORD_RE.findall(t):
                 if len(chunk) <= 48:
                     words[chunk.encode("utf-8")] += 1
         vocab_words = {}
@@ -143,12 +148,21 @@ class PagelvoTokenizer:
 
     def encode(self, text, max_len=None):
         ids = []
-        for chunk in re.findall(r"\S+\s*", text):
-            base = [len(SPECIAL_TOKENS) + b for b in chunk.encode("utf-8")]
-            ids.extend(self._encode_word(base))
+        for chunk in WORD_RE.findall(text):
+            if chunk not in self._word_cache:
+                self._word_cache[chunk] = self._encode_word([len(SPECIAL_TOKENS) + b for b in chunk.encode("utf-8")])
+            ids.extend(self._word_cache[chunk])
             if max_len and len(ids) >= max_len:
                 break
         return ids[:max_len] if max_len else ids
+
+    def encode_prompt(self, text, max_len):
+        """[CLS] passage [SEP] question. An overlong prompt loses the end of its passage, never the question."""
+        passage, mark, question = text.rpartition("\n\nQuestion:")
+        if not mark:
+            return [CLS_ID] + self.encode(text, max_len=max_len - 1)
+        q = self.encode(mark.strip() + question, max_len=max_len // 2)
+        return [CLS_ID] + self.encode(passage, max_len=max_len - len(q) - 2) + [SEP_ID] + q
 
     def decode(self, ids):
         buf = bytearray()
@@ -274,6 +288,7 @@ if HAS_TORCH:
             d = cfg["d_model"]
             self.tok_emb = nn.Embedding(vocab_size, d, padding_idx=PAD_ID)
             self.pos_emb = nn.Embedding(cfg["max_len"] + 8, d)
+            self.match_emb = nn.Embedding(4, d)  # passage or question token, and does it occur in the other part?
             self.vision = PatchEncoder(d)
             self.enc_layers = nn.ModuleList([EncoderBlock(d, cfg["n_heads"], cfg["d_ff"]) for _ in range(cfg["n_enc"])])
             self.enc_norm = nn.LayerNorm(d)
@@ -283,6 +298,7 @@ if HAS_TORCH:
             self.copy_gate = nn.Linear(d * 3, 1)
             self.fig_head = nn.Linear(d, cfg["num_fig_types"])
             self.dom_head = nn.Linear(d, self.cfg["num_domains"])
+            self.ans_head = nn.Linear(d, 1)  # training signal only: does the passage answer the question?
 
         def param_count(self):
             return sum(p.numel() for p in self.parameters())
@@ -290,8 +306,12 @@ if HAS_TORCH:
         def encode(self, src_ids, images=None):
             B, T = src_ids.shape
             pos = torch.arange(T, device=src_ids.device).unsqueeze(0).expand(B, T)
-            x = self.tok_emb(src_ids) + self.pos_emb(pos)
             text_pad = src_ids.eq(PAD_ID)
+            # Exact-match feature: a question word found nowhere in the passage is the evidence for "not answered here".
+            in_q = src_ids.eq(SEP_ID).cumsum(dim=1) > 0
+            other = in_q.unsqueeze(2) != in_q.unsqueeze(1)
+            found = (src_ids.unsqueeze(2).eq(src_ids.unsqueeze(1)) & other).any(dim=2) & ~text_pad
+            x = self.tok_emb(src_ids) + self.pos_emb(pos) + self.match_emb(in_q.long() * 2 + found.long())
             if images is not None:
                 v = self.vision(images)
                 x = torch.cat([x, v], dim=1)
@@ -338,7 +358,7 @@ if HAS_TORCH:
             enc_out, full_pad, _ = self.encode(src_ids, images=images)
             probs, _ = self.decode_probs(dec_ids, enc_out, full_pad, src_ids, src_ids.shape[1])
             cls_rep = enc_out[:, 0]
-            return probs, self.fig_head(cls_rep), self.dom_head(cls_rep)
+            return probs, self.fig_head(cls_rep), self.dom_head(cls_rep), self.ans_head(cls_rep).squeeze(-1)
 
         @torch.no_grad()
         def generate(self, src_ids, images=None, max_new_tokens=96):
@@ -408,7 +428,7 @@ if HAS_TORCH:
         @torch.no_grad()
         def generate(self, prompt, image_path=None, max_new_tokens=96):
             max_len = self.model.cfg["max_len"]
-            toks = [CLS_ID] + self.tokenizer.encode(prompt, max_len=max_len - 1)
+            toks = self.tokenizer.encode_prompt(prompt, max_len)
             src = torch.tensor([toks], device=self.device, dtype=torch.long)
             img = image_to_tensor(image_path, self.model.cfg["img_size"]).unsqueeze(0).to(self.device) if image_path else None
             out = self.model.generate(src, images=img, max_new_tokens=max_new_tokens)[0].tolist()
@@ -417,7 +437,7 @@ if HAS_TORCH:
         @torch.no_grad()
         def analyse_figure(self, prompt, image_path):
             max_len = self.model.cfg["max_len"]
-            toks = [CLS_ID] + self.tokenizer.encode(prompt, max_len=max_len - 1)
+            toks = self.tokenizer.encode_prompt(prompt, max_len)
             src = torch.tensor([toks], device=self.device, dtype=torch.long)
             img = image_to_tensor(image_path, self.model.cfg["img_size"]).unsqueeze(0).to(self.device)
             enc_out, full_pad, _ = self.model.encode(src, images=img)
