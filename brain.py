@@ -253,23 +253,147 @@ class Library:
                 )
                 for idx, ch in enumerate(chunks, 1):
                     self._add(doc, "text", idx, idx, p["url"], ch)
-            added.append(dict(id=doc, title=p["title"], url=p["url"], new=True, chunks=len(chunks), pdf_links=p["pdf_links"]))
+            pdfs_added = []
             if download_pdfs and p["pdf_links"]:
                 pdf_dir = self.home / "web_pdfs"
-                pdf_dir.mkdir(parents=True, exist_ok=True)
                 for link in p["pdf_links"][:3]:
-                    try:
-                        resp = scraper.requests.get(link, timeout=30)
-                        if resp.ok and b"%PDF" in resp.content[:16]:
-                            fname = pdf_dir / (hashlib.sha256(link.encode()).hexdigest()[:10] + ".pdf")
-                            fname.write_bytes(resp.content)
-                            self.learn(fname, domain=domain)
-                    except Exception:
-                        pass
+                    fname = scraper.download_pdf(link, pdf_dir)
+                    if fname:
+                        res = self.learn(fname, domain=domain)
+                        pdfs_added.append(res)
+            added.append(dict(
+                id=doc,
+                title=p["title"],
+                url=p["url"],
+                new=True,
+                chunks=len(chunks),
+                pdf_links=p["pdf_links"],
+                pdfs_learned=pdfs_added,
+            ))
         self.index()
         self.train_domains()
         self.evaluate()
         return added
+
+    def research(self, target, domain=None, max_pdfs=5, tell=print):
+        """End-to-end research skill: from a topic OR a paper-list PDF, fetch via Apify, download PDFs,
+        scan text & cropped diagrams/flowcharts, study figures (when model is loaded), and evaluate.
+        """
+        target_path = Path(str(target))
+        if target_path.is_file() and target_path.suffix.lower() == ".pdf":
+            queries = scraper.extract_paper_queries_from_pdf(target_path)
+            domain = domain or target_path.stem
+            tell(f"Extracted {len(queries)} paper queries/links from {target_path.name}")
+        else:
+            queries = [str(target)]
+
+        pdf_dir = self.home / "web_pdfs"
+        web_docs, pdfs_learned, figures_extracted = 0, 0, 0
+        for q in queries:
+            if pdfs_learned >= max_pdfs:
+                break
+            direct_links = scraper.extract_pdf_links(q, source_url=q if q.startswith(("http://", "https://")) else None)
+            if not direct_links and not q.startswith(("http://", "https://")):
+                direct_links = scraper.find_paper_pdfs(q)
+
+            got_pdf = False
+            for link in direct_links:
+                if pdfs_learned >= max_pdfs:
+                    break
+                fname = scraper.download_pdf(link, pdf_dir)
+                if not fname:
+                    continue
+                fig_dir = self.home / "figures" / file_id(fname)
+                try:
+                    parsed = read_pdf(fname, fig_dir)
+                except Exception:
+                    fname.unlink(missing_ok=True)
+                    shutil.rmtree(fig_dir, ignore_errors=True)
+                    continue
+                front = f"{parsed['title']} {parsed['abstract']} " + " ".join(c["text"][:400] for c in parsed["chunks"][:2])
+                if not q.startswith(("http://", "https://")) and not scraper.title_matches(q, front):
+                    fname.unlink(missing_ok=True)
+                    shutil.rmtree(fig_dir, ignore_errors=True)
+                    continue
+                res = self.learn(fname, domain=domain, parsed=parsed)
+                got_pdf = True
+                if res.get("new"):
+                    pdfs_learned += 1
+                    figures_extracted += res.get("figures", 0)
+                    tell(f"[PDF] {res['title'][:65]} ({res['pages']}p, {res['figures']} figures)")
+                break
+            if got_pdf:
+                continue
+
+            search_q = q if q.startswith(("http://", "https://")) else scraper.clean_paper_title(q)
+            tell(f"[Apify] Searching: {search_q}")
+            pages = scraper.scrape_web(search_q, max_results=3)
+            pages.sort(key=lambda p: (
+                not scraper.title_matches(q, f"{p['title']} {p['url']}"),
+                any(h in p["url"].lower() for h in scraper.SOCIAL_HOSTS),
+            ))
+            for p in pages:
+                if any(h in p["url"].lower() for h in scraper.SOCIAL_HOSTS):
+                    continue
+                for link in p["pdf_links"][:2]:
+                    if pdfs_learned >= max_pdfs:
+                        break
+                    fname = scraper.download_pdf(link, pdf_dir)
+                    if not fname:
+                        continue
+                    fig_dir = self.home / "figures" / file_id(fname)
+                    try:
+                        parsed = read_pdf(fname, fig_dir)
+                    except Exception:
+                        fname.unlink(missing_ok=True)
+                        shutil.rmtree(fig_dir, ignore_errors=True)
+                        continue
+                    front = f"{parsed['title']} {parsed['abstract']} " + " ".join(c["text"][:400] for c in parsed["chunks"][:2])
+                    if not q.startswith(("http://", "https://")) and not scraper.title_matches(q, front):
+                        fname.unlink(missing_ok=True)
+                        shutil.rmtree(fig_dir, ignore_errors=True)
+                        continue
+                    res = self.learn(fname, domain=domain, parsed=parsed)
+                    got_pdf = True
+                    if res.get("new"):
+                        pdfs_learned += 1
+                        figures_extracted += res.get("figures", 0)
+                        tell(f"[PDF] {res['title'][:65]} ({res['pages']}p, {res['figures']} figures)")
+                    break
+                if got_pdf:
+                    break
+            if not got_pdf:
+                for p in pages:
+                    if any(h in p["url"].lower() for h in scraper.SOCIAL_HOSTS):
+                        continue
+                    chunks = p["chunks"]
+                    if len(chunks) >= 2 and scraper.title_matches(q, f"{p['title']} {chunks[0]}"):
+                        doc = hashlib.sha256(p["url"].encode("utf-8")).hexdigest()[:12]
+                        if not self.rows("select id from docs where id=?", doc):
+                            with self.lock, self.db:
+                                self.db.execute(
+                                    "insert into docs(id,file,title,abstract,pages,scanned,domain,taught,added) values(?,?,?,?,?,?,?,?,?)",
+                                    (doc, p["url"], p["title"], chunks[0], len(chunks), 0, domain, int(bool(domain)), time.time()),
+                                )
+                                for idx, ch in enumerate(chunks, 1):
+                                    self._add(doc, "text", idx, idx, p["url"], ch)
+                            web_docs += 1
+                        break
+
+        figures_studied = 0
+        if self.brain.can_chat():
+            figures_studied = self.study(tell=lambda i, n, t: tell(f"[Study {i + 1}/{n}] {t}"))
+        self.index()
+        self.train_domains()
+        growth = self.evaluate()
+        return dict(
+            queries=len(queries),
+            web_docs=web_docs,
+            pdfs_learned=pdfs_learned,
+            figures_extracted=figures_extracted,
+            figures_studied=figures_studied,
+            growth=growth,
+        )
 
     @staticmethod
     def _figure_text(f):
@@ -686,11 +810,21 @@ if __name__ == "__main__":
               f"domain_acc={g['domain_acc']}, retrieval_acc={g['retrieval_acc']}, target_neural~{g['target_neural_params']:,}")
     elif cmd == "scrape":
         dom_arg = sys.argv[3] if len(sys.argv) > 3 else None
-        res = lib.learn_web(arg, domain=dom_arg)
+        res = lib.learn_web(arg, domain=dom_arg, download_pdfs=True)
         for r in res:
-            print(f"{'NEW' if r['new'] else 'KNOWN'} | {r['title'][:70]} ({r['url']})")
+            print(f"{'NEW' if r['new'] else 'KNOWN'} | {r['title'][:70]} ({r['url']}) | pdfs={len(r.get('pdfs_learned', []))}")
         g = lib.growth_status()
         print(f"Growth: Stage {g['stage']} ({g['stage_name']}) | {g['docs']} docs | {g['local_params']:,} local params")
+    elif cmd == "research":
+        dom_arg = sys.argv[3] if len(sys.argv) > 3 else None
+        max_p = int(sys.argv[4]) if len(sys.argv) > 4 else 5
+        rep = lib.research(arg, domain=dom_arg, max_pdfs=max_p)
+        g = rep["growth"]
+        print(
+            f"Research complete: {rep['pdfs_learned']} new PDFs, {rep['web_docs']} web pages, "
+            f"{rep['figures_extracted']} figures extracted, {rep['figures_studied']} studied | "
+            f"Stage {g['stage']} ({g['stage_name']}), {g['local_params']:,} local params"
+        )
     elif cmd == "ask":
         r = lib.ask(arg)
         print(r["answer"], "\n")

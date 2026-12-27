@@ -79,8 +79,141 @@ def chunk_markdown(text, size=CHUNK):
     return chunks
 
 
-def extract_pdf_links(text):
-    return list(dict.fromkeys(re.findall(r"https?://[^\s)\"'>]+\.pdf(?:\?[^\s)\"'>]+)?", text or "", re.I)))
+SKIP_HOSTS = (
+    "linkedin.com", "facebook.com", "x.com", "twitter.com", "instagram.com", "tiktok.com",
+    "youtube.com", "reddit.com", "scribd.com", "researchgate.net", "academia.edu", "coursehero.com",
+)
+SOCIAL_HOSTS = SKIP_HOSTS
+
+
+def clean_paper_title(query):
+    """Strip trailing year/tag like '(2016)' or '(2021/2022)' for cleaner paper search."""
+    return re.sub(r"\s*\((?:19|20)\d{2}(?:/(?:19|20)\d{2})?\)\s*$", "", query).strip()
+
+
+def title_matches(query, text, strict=False):
+    """True when distinctive words from the paper title appear in text."""
+    stop = {"a", "an", "and", "the", "of", "in", "on", "to", "for", "with", "from", "by", "as", "at", "be", "can", "ai", "ml", "llm", "llms"}
+    clean_q = clean_paper_title(query).lower()
+    words = [w for w in re.findall(r"[a-z0-9]{3,}", clean_q) if w not in stop]
+    if not words:
+        words = re.findall(r"[a-z0-9]{3,}", clean_q)
+    if not words:
+        return True
+    hay = (text or "").lower()
+    hits = sum(w in hay for w in words)
+    ratio = 0.8 if strict else 0.6
+    if hits < max(1, min(len(words), round(len(words) * ratio))):
+        return False
+    if strict:
+        cand_words = [w for w in re.findall(r"[a-z0-9]{3,}", hay) if w not in stop]
+        if cand_words and len(set(words)) / max(1, len(set(cand_words))) < 0.5:
+            return False
+    return True
+
+
+def find_paper_pdfs(query, max_results=3):
+    """Fast academic PDF discovery via arXiv API and OpenAlex before falling back to Apify."""
+    import xml.etree.ElementTree as ET
+
+    title = clean_paper_title(query)
+    ym = re.search(r"\((19\d{2}|20\d{2})", query)
+    year = int(ym.group(1)) if ym else None
+    urls = []
+
+    # 1. arXiv API (skipped for pre-1991 papers like Turing 1950)
+    if year is None or year >= 1991:
+        try:
+            r = requests.get("https://export.arxiv.org/api/query", params={"search_query": f'ti:"{title}"', "max_results": max_results}, timeout=10)
+            if r.ok:
+                root = ET.fromstring(r.text)
+                for e in root.findall("{http://www.w3.org/2005/Atom}entry"):
+                    t = (e.findtext("{http://www.w3.org/2005/Atom}title") or "").strip().replace("\n", " ")
+                    eid = (e.findtext("{http://www.w3.org/2005/Atom}id") or "").strip()
+                    if eid and title_matches(query, t, strict=True):
+                        urls.append(eid.replace("/abs/", "/pdf/") + ".pdf")
+        except Exception:
+            pass
+
+    # 2. OpenAlex open-access PDF lookup
+    if not urls:
+        try:
+            r = requests.get("https://api.openalex.org/works", params={"search": title, "per-page": 4}, timeout=10)
+            if r.ok:
+                for w in r.json().get("results", []):
+                    wt = w.get("title") or ""
+                    wy = w.get("publication_year")
+                    pdf_u = (w.get("open_access") or {}).get("oa_url") or ((w.get("primary_location") or {}).get("pdf_url"))
+                    year_ok = (year is None) or (wy is None) or abs(int(wy) - year) <= 2
+                    if pdf_u and year_ok and title_matches(query, wt, strict=True):
+                        urls.append(pdf_u)
+        except Exception:
+            pass
+
+    return [u for u in dict.fromkeys(urls) if not any(h in u.lower() for h in SKIP_HOSTS)]
+
+
+def extract_pdf_links(text, source_url=None):
+    links = re.findall(r"https?://[^\s)\"'>]+\.pdf(?:\?[^\s)\"'>]+)?", text or "", re.I)
+    for m in re.findall(r"https?://arxiv\.org/(?:abs|html|pdf)/([0-9]+\.[0-9]+(?:v\d+)?|[a-z-]+/[0-9]+)", f"{source_url or ''} {text or ''}", re.I):
+        links.append(f"https://arxiv.org/pdf/{m}.pdf")
+    if source_url and re.search(r"\.pdf(?:\?|$)", source_url, re.I):
+        links.insert(0, source_url)
+    return [u for u in dict.fromkeys(links) if not any(h in u.lower() for h in SOCIAL_HOSTS)]
+
+
+def download_pdf(url, out_dir, timeout=45):
+    """Download a PDF URL into out_dir if it is a valid PDF, returning its Path or None."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0 Pagelvo/1.0"}, timeout=timeout, allow_redirects=True)
+        if not r.ok or b"%PDF" not in r.content[:32]:
+            return None
+        import hashlib
+        dest = out_dir / (hashlib.sha256(url.encode("utf-8")).hexdigest()[:12] + ".pdf")
+        if not dest.exists():
+            dest.write_bytes(r.content)
+        return dest
+    except Exception:
+        return None
+
+
+def extract_paper_queries_from_pdf(pdf_path):
+    """Read a PDF containing a list of research papers (URLs or titles) into search/download queries."""
+    from collections import Counter
+    import pymupdf
+
+    doc = pymupdf.open(pdf_path)
+    urls, lines = [], []
+    sizes = Counter()
+    for page in doc:
+        for lnk in page.get_links():
+            uri = (lnk.get("uri") or "").strip()
+            if uri.startswith(("http://", "https://")):
+                urls.append(uri)
+        for block in page.get_text("dict").get("blocks", []):
+            for line_obj in block.get("lines", []):
+                spans = [s for s in line_obj.get("spans", []) if s["text"].strip()]
+                if not spans:
+                    continue
+                txt = "".join(s["text"] for s in spans).strip()
+                sz = round(max(s["size"] for s in spans), 1)
+                sizes[sz] += len(txt)
+                lines.append((sz, txt))
+                urls.extend(re.findall(r"https?://[^\s)\"'>]+", txt))
+
+    body_sz = sizes.most_common(1)[0][0] if sizes else 12.0
+    titles = []
+    for sz, raw in lines:
+        if sz > body_sz + 1.5:
+            continue
+        line = re.sub(r"^\s*(?:\[\d+\]|\d+[.)]|[-*•])\s*", "", raw).strip()
+        if not line or line.startswith("http") or len(line) > 220 or re.search(r"\b(timeline|table of contents)\b", line, re.I):
+            continue
+        if len(re.findall(r"[A-Za-z]{2,}", line)) >= 3:
+            titles.append(line)
+    return list(dict.fromkeys(urls + titles))
 
 
 def scrape_web(query_or_url, max_results=3, actor=DEFAULT_ACTOR, timeout=180):
@@ -112,6 +245,6 @@ def scrape_web(query_or_url, max_results=3, actor=DEFAULT_ACTOR, timeout=180):
             title=str(title).strip()[:160],
             markdown=md,
             chunks=chunk_markdown(md),
-            pdf_links=extract_pdf_links(md),
+            pdf_links=extract_pdf_links(md, source_url=url),
         ))
     return out

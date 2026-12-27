@@ -19,10 +19,12 @@ To enable Apify web scraping, keep your token in a local gitignored `.env` file 
 APIFY_API_TOKEN=your_apify_token_here
 ```
 
-Scrape a topic or URL directly into Pagelvo's library:
+Scrape a topic or URL directly into Pagelvo's library, or run end-to-end topic / paper-list PDF research (Apify search → PDF download → scan & crop figures → evaluate):
 
 ```bash
 python brain.py scrape "buck converter control design" power_electronics
+python brain.py research "attention is all you need" transformers 3
+python brain.py research my_paper_list.pdf my_domain 5
 ```
 
 ## Workflow (VS Code → GitHub → Kaggle T4)
