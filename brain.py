@@ -717,12 +717,23 @@ class Library:
                 doubts=[],
             )
         shown = figures[:1]
-        context = "\n\n".join(f"[{i + 1}] {r['text'][:700]}" for i, r in enumerate(src[:4]))
+        top_src = src[:4]
+        asked = [t for t in dict.fromkeys(_tokens(question)) if t not in {"much", "many", "used", "evaluate", "find", "does", "make", "give", "tell", "show", "work"}]
+        hay_words = set(_tokens(" ".join(f"{r['title']} {r['section']} {r['text'][:700]}" for r in top_src)))
+        hits = sum(t in hay_words or (len(t) >= 5 and any(w.startswith(t[:5]) for w in hay_words)) for t in asked)
+        if len(asked) >= 3 and hits < max(2, len(asked) * 0.45):
+            return dict(answer="The source does not answer this.", sources=src, figures=figures, doubts=[])
+
+        context = "\n\n".join(f"[{i + 1}] {r['text'][:700]}" for i, r in enumerate(top_src))
         prompt = f"{context}\n\nQuestion: {question}\nAnswer from the source and cite it."
         answer = self.brain.generate(prompt, image_path=shown[0]["image"] if shown else None, max_new_tokens=128)
-        if not answer:
-            answer = f"{src[0]['text'][:400]} [1]."
-        return dict(answer=answer, sources=src, figures=figures, doubts=check(answer, src))
+        doubts = check(answer, src) if answer else [("empty", "no answer")]
+        if not answer or ("does not answer this" not in answer.lower() and (doubts or not re.search(r"\[\d+\]", answer) or not _is_coherent(answer, top_src))):
+            grounded = _best_grounded_answer(question, top_src)
+            if grounded:
+                answer = grounded
+                doubts = check(answer, src)
+        return dict(answer=answer, sources=src, figures=figures, doubts=doubts)
 
     ASPECTS = dict(problem="problem motivation goal", method="method approach design algorithm we propose", data="dataset experiments setup workload measured",
                    results="results show improvement performance accuracy", limits="limitation future work drawback assumption fails")
@@ -739,14 +750,138 @@ class Library:
                 top = hits[0]
                 if self.brain.can_chat():
                     txt = self.brain.generate(f"[1] {top['text'][:900]}\n\nQuestion: Summarise the {a} from this paper.\nAnswer from the source and cite it.", max_new_tokens=80)
+                    cited_txt = txt if re.search(r"\[\d+\]", txt or "") else f"{txt} [1]."
+                    if not txt or "does not answer this" in txt.lower() or check(cited_txt, [top]) or not _is_coherent(txt, [top]):
+                        txt = _best_grounded_answer(q, [top], cite=False)
                 else:
-                    txt = top["text"][:260].rsplit(".", 1)[0] + "."
+                    txt = _best_grounded_answer(q, [top], cite=False)
                 out[a] = dict(text=txt or top["text"][:240], source=1, page=top["page"])
             else:
                 out[a] = dict(text="not stated", source=0, page=1)
         with self.lock, self.db:
             self.db.execute("update docs set digest=? where id=?", (json.dumps(out), doc))
         return out
+
+    def _pick_papers(self, target=None, limit=8):
+        """Select distinct papers by domain name, topic search, or library order."""
+        if target:
+            by_dom = self.rows("select id, title, domain from docs where domain=? order by added desc limit ?", target, limit)
+            if by_dom:
+                return [dict(r) for r in by_dom]
+            seen, picked = set(), []
+            for r in self.search(target, k=max(24, limit * 4)):
+                if r["doc"] and r["doc"] not in seen:
+                    seen.add(r["doc"])
+                    picked.append(dict(id=r["doc"], title=r["title"], domain=r["domain"]))
+                    if len(picked) >= limit:
+                        break
+            if picked:
+                return picked
+        return [dict(r) for r in self.rows("select id, title, domain from docs order by added desc limit ?", limit)]
+
+    def gaps(self, target=None, limit=8):
+        """Cross-paper pattern & loophole scan across a domain or topic, grounded with page citations."""
+        papers = self._pick_papers(target, limit=limit)
+        patterns, loopholes, sources = [], [], []
+        for p in papers:
+            dig = self.digest(p["id"])
+            for kind, bucket in [("method", patterns), ("limits", loopholes)]:
+                entry = dig.get(kind, {})
+                txt = (entry.get("text") or "").strip()
+                if txt and txt != "not stated" and len(_tokens(txt)) >= 5 and not _is_boilerplate(txt):
+                    idx = len(sources) + 1
+                    sources.append(dict(title=p["title"], domain=p["domain"], page=entry.get("page", 1), kind=kind))
+                    bucket.append(f"{txt.rstrip('.')} [{idx}].")
+            lim_hits = self.search(f"{target or ''} limitation failure drawback assumption open problem", [p["id"]], k=3)
+            for h in lim_hits[:1]:
+                sent = _best_grounded_answer("limitation failure drawback assumption vulnerability challenge", [h], cite=False)
+                if sent and len(_tokens(sent)) >= 5 and not _is_boilerplate(sent) and not any(sent[:40] in x for x in loopholes):
+                    idx = len(sources) + 1
+                    sources.append(dict(title=p["title"], domain=p["domain"], page=h["page"], kind="excerpt"))
+                    loopholes.append(f"{sent.rstrip('.')} [{idx}].")
+        return dict(scope=target or "library", papers=papers, patterns=patterns, gaps=loopholes, sources=sources)
+
+    def plan(self, goal, limit=6):
+        """Synthesize existing methods, documented loopholes, and proposed design steps for a research goal."""
+        gap_report = self.gaps(goal, limit=limit)
+        sources = list(gap_report["sources"])
+        approaches, notes = [], []
+        seen_docs = set()
+        for r in self.search(f"{goal} method defense mechanism architecture framework", k=max(16, limit * 3)):
+            if r["kind"] == "note":
+                idx = len(sources) + 1
+                sources.append(dict(title="your own note", domain=None, page=1, kind="note"))
+                notes.append(f"{r['text'][:240].rstrip('.')} [{idx}].")
+                continue
+            if r["doc"] in seen_docs:
+                continue
+            seen_docs.add(r["doc"])
+            sent = _best_grounded_answer(f"{goal} method approach architecture defense", [r], cite=False)
+            if sent and len(_tokens(sent)) >= 5 and not _is_boilerplate(sent):
+                idx = len(sources) + 1
+                sources.append(dict(title=r["title"], domain=r["domain"], page=r["page"], kind="method"))
+                approaches.append(f"{sent.rstrip('.')} [{idx}].")
+            if len(approaches) >= limit:
+                break
+        return dict(
+            goal=goal,
+            papers=gap_report["papers"],
+            approaches=approaches or gap_report["patterns"],
+            loopholes=gap_report["gaps"],
+            notes=notes,
+            sources=sources,
+        )
+
+
+def _is_boilerplate(text):
+    return bool(re.search(r"did you describe|thank .{0,40} for (?:review|comments)|broader impact|checklist|\[yes\]|\[no\]|\[n/a\]", text, re.I))
+
+
+def _is_coherent(answer, sources):
+    """Reject word-salad, repetitive loops, or fragment answers before returning them."""
+    plain = re.sub(r"\[[\d,\s]+\]", "", answer)
+    words = re.findall(r"[A-Za-z0-9]{2,}", plain.lower())
+    if len(words) < 5:
+        return False
+    counts = {}
+    for w in words:
+        if len(w) >= 4 and w not in STOP:
+            counts[w] = counts.get(w, 0) + 1
+            if counts[w] >= 3:
+                return False
+    src_words = re.findall(r"[A-Za-z0-9]{2,}", " ".join(r["text"] for r in sources).lower())
+    src_bigrams = set(zip(src_words, src_words[1:]))
+    ans_bigrams = list(zip(words, words[1:]))
+    return not ans_bigrams or sum(bg in src_bigrams for bg in ans_bigrams) >= max(1, len(ans_bigrams) * 0.25)
+
+
+def _best_grounded_answer(question, sources, cite=True):
+    """Pick up to two sentences from retrieved sources that best match question terms."""
+    q_toks = set(_tokens(question))
+    candidates = []
+    for idx, r in enumerate(sources, 1):
+        clean = re.sub(r"\s+", " ", r["text"]).strip()
+        for s in re.split(r"(?<=[.!?])\s+", clean):
+            s = s.strip()
+            if len(s.split()) < 6 or len(s) > 320 or s[-1] not in ".!?" or _is_boilerplate(s):
+                continue
+            s_toks = set(_tokens(s))
+            overlap = len(q_toks & s_toks)
+            if overlap > 0:
+                score = overlap + (0.2 if idx == 1 else 0.0)
+                candidates.append((score, -idx, s, idx))
+    if not candidates:
+        return f"{sources[0]['text'][:280].rsplit('.', 1)[0].strip()} [1]." if cite else sources[0]["text"][:260].rsplit(".", 1)[0].strip() + "."
+    candidates.sort(key=lambda x: (-x[0], -x[1]))
+    chosen, seen = [], set()
+    for _, _, s, idx in candidates:
+        if s in seen:
+            continue
+        seen.add(s)
+        chosen.append(f"{s.rstrip('.!?')} [{idx}]." if cite else s)
+        if len(chosen) >= 2:
+            break
+    return " ".join(chosen)
 
 
 def check(answer, sources):
@@ -848,6 +983,34 @@ if __name__ == "__main__":
             print(f"[{i + 1}] {lib.where(s)}" + (f"  {s['image']}" if s["kind"] == "figure" else ""))
         for s, why in r["doubts"]:
             print(f"CHECK THIS: {s} ({why})")
+    elif cmd == "gaps":
+        rep = lib.gaps(arg or None)
+        print(f"=== Cross-paper Patterns & Loopholes ({rep['scope']}, {len(rep['papers'])} papers) ===")
+        print("\nPatterns & Methods:")
+        for p in rep["patterns"]:
+            print(" -", p)
+        print("\nDocumented Loopholes & Limits:")
+        for g_item in rep["gaps"]:
+            print(" -", g_item)
+        print("\nSources:")
+        for i, s in enumerate(rep["sources"], 1):
+            print(f"[{i}] {s['title']}, p. {s['page']} ({s['kind']})")
+    elif cmd == "plan":
+        rep = lib.plan(arg)
+        print(f"=== Research Plan: {rep['goal']} ({len(rep['papers'])} papers) ===")
+        print("\n1. Existing Approaches:")
+        for a in rep["approaches"]:
+            print(" -", a)
+        print("\n2. Known Loopholes & Constraints:")
+        for g_item in rep["loopholes"]:
+            print(" -", g_item)
+        if rep["notes"]:
+            print("\n3. Your Notes:")
+            for n in rep["notes"]:
+                print(" -", n)
+        print("\nSources:")
+        for i, s in enumerate(rep["sources"], 1):
+            print(f"[{i}] {s['title']}, p. {s['page']} ({s['kind']})")
     else:
         g = lib.growth_status()
         b = lib.brain.info()

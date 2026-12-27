@@ -381,14 +381,26 @@ if HAS_TORCH:
             return probs, self.fig_head(cls_rep), self.dom_head(cls_rep), self.ans_head(cls_rep).squeeze(-1)
 
         @torch.no_grad()
-        def generate(self, src_ids, images=None, max_new_tokens=96):
+        def generate(self, src_ids, images=None, max_new_tokens=96, rep_penalty=1.2, no_repeat_ngram=3):
             self.eval()
             enc_out, full_pad, _ = self.encode(src_ids, images=images)
             B = src_ids.shape[0]
             out = torch.full((B, 1), BOS_ID, device=src_ids.device, dtype=torch.long)
             for _ in range(max_new_tokens):
                 probs, _ = self.decode_probs(out, enc_out, full_pad, src_ids, src_ids.shape[1])
-                nxt = probs[:, -1].argmax(dim=-1, keepdim=True)
+                step_probs = probs[:, -1].clone()
+                for b in range(B):
+                    seq = out[b].tolist()
+                    if rep_penalty > 1.0:
+                        for tid in set(seq[-20:]):
+                            if tid >= 4:
+                                step_probs[b, tid] /= rep_penalty
+                    if no_repeat_ngram >= 2 and len(seq) >= no_repeat_ngram - 1:
+                        prefix = seq[-(no_repeat_ngram - 1):]
+                        for j in range(len(seq) - no_repeat_ngram + 1):
+                            if seq[j:j + no_repeat_ngram - 1] == prefix:
+                                step_probs[b, seq[j + no_repeat_ngram - 1]] = 0.0
+                nxt = step_probs.argmax(dim=-1, keepdim=True)
                 out = torch.cat([out, nxt], dim=1)
                 if (nxt == EOS_ID).all():
                     break
