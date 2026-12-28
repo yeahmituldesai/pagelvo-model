@@ -24,7 +24,9 @@ from pathlib import Path
 
 import numpy as np
 
+import deep_research
 import domain as dom
+import explain
 import model as mdl
 import scraper
 from reader import limit_ocr_threads, read_pdf
@@ -55,12 +57,22 @@ IDENTITY_RE = re.compile(
     re.I,
 )
 
+DEEP_RE = re.compile(
+    r"\b(deep\s+research|match\s+(?:chapters?|sections?)|compare\s+(?:chapters?|sections?|papers?|books?)\s+deeply|"
+    r"form\s+(?:something\s+new|new\s+ideas?)|propose\s+(?:new\s+)?(?:ideas?|hypothes[ie]s))\b",
+    re.I,
+)
 # Questions about Pagelvo itself. Narrower than IDENTITY_RE: these skip the library, whose passages would drown them out.
 SELF_RE = re.compile(
     r"\b(who|what) are you\b|\bwho (made|built|created|designed|trained) (you|pagelvo)\b|\bwho am i talking to\b|"
-    r"\byour (name|creator|maker|purpose|skills)\b|\bintroduce yourself\b|\bwhat can you do\b|\bwho is (pagelvo|raithymon)\b",
+    r"\byour (name|creator|maker|purpose|skills|capabilities|abilities)\b|\bintroduce yourself\b|\bwhat (can|do) you do\b|\bhow (can|do) you (help|work)\b|\bwhat can i ask\b|"
+    r"^\W*(are you|help)\b[\w\s]{0,20}\W*$|\bwho is (pagelvo|raithymon)\b",
     re.I,
 )
+# The network knows its name and its creator. What it can do for someone takes more than the one sentence it was taught.
+NAME_RE = re.compile(r"\b(who|name|creator|maker)\b|^\W*are you\b", re.I)
+HELLO_RE = re.compile(r"^\W*(hi|hey|hello|hiya|good (morning|afternoon|evening))( there| pagelvo)?\W*$", re.I)
+THANKS_RE = re.compile(r"^\W*(thanks?( you)?( (so|very) much| a lot)?|thx|great|perfect|nice|cool)( pagelvo)?\W*$", re.I)
 
 
 def estimate_neural_params(cfg, vocab_size=None):
@@ -72,7 +84,16 @@ def estimate_neural_params(cfg, vocab_size=None):
     emb = v * d + (cfg["max_len"] + 8) * d + 4 * d
     enc_blk = 2 * d + (4 * d * d) + 2 * d + (d * cfg["d_ff"] + cfg["d_ff"]) + (cfg["d_ff"] * d + d)
     dec_blk = 4 * d + (8 * d * d) + 2 * d + (d * cfg["d_ff"] + cfg["d_ff"]) + (cfg["d_ff"] * d + d)
-    heads = (2 * d + 2 * d) + (v * d) + (3 * d + 1) + (d * cfg["num_fig_types"] + cfg["num_fig_types"]) + (d * 2 + 2) + (d + 1)
+    heads = (
+        (2 * d + 2 * d)
+        + (v * d)
+        + (3 * d + 1)
+        + (d * cfg["num_fig_types"] + cfg["num_fig_types"])
+        + (d * 2 + 2)
+        + (d + 1)
+        + (d * cfg.get("num_rel_types", len(mdl.RELATION_TYPES)) + cfg.get("num_rel_types", len(mdl.RELATION_TYPES)))
+        + (d + 1)
+    )
     return vision + emb + cfg["n_enc"] * enc_blk + cfg["n_dec"] * dec_blk + heads
 
 
@@ -158,6 +179,10 @@ class NeuralBrain:
             raise RuntimeError("No trained Pagelvo checkpoint loaded.")
         return self.engine.generate(prompt, image_path=image_path, max_new_tokens=max_new_tokens)
 
+    def closeness(self, question, texts):
+        """How near each text is in meaning to the question, as the network sees it."""
+        return (self.embed(texts) @ self.embed([question], query=True)[0]).tolist()
+
     def analyse_figure(self, prompt, image_path):
         if not self.engine:
             raise RuntimeError("No trained Pagelvo checkpoint loaded.")
@@ -194,6 +219,7 @@ class Library:
         self.brain = NeuralBrain(self.home)
         self.domains = dom.DomainModel()
         self._vecs = None
+        deep_research.ensure_schema(self)
         self._follow_move()
         self.train_domains()
 
@@ -235,6 +261,7 @@ class Library:
                 self._add(doc, "text", c["page"], c["page_end"], c["section"], c["text"])
             for f in r["figures"]:
                 self._add(doc, "figure", f["page"], f["page"], "", self._figure_text(f), f["image"], f)
+        deep_research.study_sections(self, doc=doc)
         return dict(id=doc, title=r["title"], new=True, pages=r["pages"], figures=len(r["figures"]), scanned=r["scanned"])
 
     def learn_web(self, query_or_url, domain=None, max_results=3, download_pdfs=False):
@@ -456,6 +483,7 @@ class Library:
         with self.lock, self.db:
             self.db.execute("delete from words where rowid in (select id from items where doc=?)", (doc,))
             self.db.execute("delete from items where doc=?", (doc,))
+            self.db.execute("delete from section_notes where doc=?", (doc,))
             self.db.execute("delete from docs where id=?", (doc,))
             self._vecs = None
 
@@ -674,96 +702,110 @@ class Library:
         return f"{r['title']}{what}, p. {r['page']}" + (f"-{r['page_end']}" if r["page_end"] != r["page"] else "")
 
     def _seed_answer(self, growth):
-        skills_md = "\n".join(f"- {s}" for s in SKILLS)
+        skills_md = "\n".join(f"- {s}." for s in SKILLS)
         neural = (
-            f"{growth['neural_params']:,} trained neural params (loaded)"
+            f"The network I was trained with has {growth['neural_params']:,} parameters."
             if growth["neural_loaded"]
-            else f"not loaded yet — Kaggle T4 target Stage {growth['stage']} (~{growth['target_neural_params']:,} params, d_model={growth['d_model']}, layers={growth['n_enc']})"
+            else f"My network is not loaded yet. The next one to train has about {growth['target_neural_params']:,} parameters (d_model={growth['d_model']}, layers={growth['n_enc']})."
         )
         return (
-            f"I am **{NAME}**, built by **{CREATOR}**.\n\n"
-            f"**Purpose:** {PURPOSE}\n\n"
-            f"**Current stage:** Stage {growth['stage']} ({growth['stage_name']}) — "
-            f"{growth['docs']} PDFs learned, {growth['local_params']:,} local domain params, neural model: {neural}.\n\n"
-            f"**Core skills:**\n{skills_md}"
+            f"I am **{NAME}**, built by **{CREATOR}**. I read your papers and books and explain them, and I show the page behind every statement. What your papers do not say, I do not make up.\n\n"
+            "### What you can ask me\n\n"
+            "- **What something is, how it works, or why it is done:** “How does multi-head attention work?”\n"
+            "- **A diagram or a table:** “Explain Figure 1”\n"
+            "- **A whole paper:** “Summarise this paper”, “Evaluate this paper”, “What are its limits?”\n"
+            "- **Two things side by side:** “Compare fine-tuning and prompting”\n"
+            "- **More about my last answer:** “Why?”, “Tell me more”, “In simpler words”\n\n"
+            f"### What I can do\n\n{skills_md}\n\n"
+            f"### How far I have grown\n\nStage {growth['stage']}, {growth['stage_name']}: {growth['docs']} papers learned. {neural}"
         )
 
-    def ask(self, question, docs=None, k=8):
-        """-> {answer, sources, figures, doubts}. Every claim carries [n]; doubts lists the sentences that failed the check."""
+    def ask(self, question, docs=None, k=8, before=None):
+        """-> {answer, sources, figures, doubts, ...}. Every claim carries [n]; doubts lists the sentences that failed the check.
+
+        The explanation itself is put together in explain.py. `before` is the `focus` of the previous answer, so that "why?" and "explain more" work.
+        `k` is kept for older callers: explain.py reads as many passages as a question needs.
+        """
+        plain = lambda answer: dict(answer=answer, sources=[], figures=[], doubts=[])
         growth = self.growth_status()
-        src = [] if SELF_RE.search(question) else self.search(question, docs, k)
-        if not src:
-            if self.brain.can_chat() and (growth["docs"] == 0 or IDENTITY_RE.search(question)):
-                answer = self.brain.generate(f"Identity & skills query: {question}")
-                if answer:
-                    return dict(answer=answer, sources=[], figures=[], doubts=[])
-            if IDENTITY_RE.search(question):
-                return dict(answer=self._seed_answer(growth), sources=[], figures=[], doubts=[])
-            msg = (
-                "Nothing in my library yet (Stage 0: Seed — I only know my identity as Pagelvo, built by Raithymon, "
-                "my purpose, and my task skills). Run `python brain.py learn <pdf_or_folder>` so I can start learning and growing."
-                if growth["docs"] == 0
-                else "Nothing in your library matches this question."
+        if THANKS_RE.match(question):
+            return plain("You are welcome. Ask me anything else about your papers.")
+        if HELLO_RE.match(question):
+            return plain(f"Hello, I am **{NAME}**. I explain what is in your papers, with their diagrams and the page behind every statement. "
+                         + (f"Ask me about any of the {growth['docs']} I have read, or add another PDF." if growth["docs"] else "Add a PDF to begin."))
+        if SELF_RE.search(question) or (growth["docs"] == 0 and IDENTITY_RE.search(question)):
+            answer = self.brain.generate(f"Identity & skills query: {question}") if self.brain.can_chat() and NAME_RE.search(question) else None
+            return plain(answer or self._seed_answer(growth))
+        if growth["docs"] == 0:
+            return plain("My library is still empty, so I have nothing to explain yet. Add a PDF with the + button in the browser, or with `python brain.py learn <pdf or folder>`, and ask me again.")
+        if DEEP_RE.search(question):
+            return self._ask_deep(question, docs)
+        r = explain.answer(self, question, docs, before)
+        return r | dict(doubts=check(re.sub(r"(?m)^#+ .*$|!\[[^\]]*\]\([^)]*\)", "", r["answer"]), r["sources"]) if r["sources"] and not r["refused"] else [])
+
+    def _ask_deep(self, question, docs=None):
+        """Run deep cross-document research from chat and return standard ask() payload with [n] citations."""
+        topic = re.sub(
+            r"^(?:please\s+)?(?:run\s+)?(?:deep\s+research(?:\s+on)?|match\s+(?:chapters?|sections?)(?:\s+on)?|"
+            r"form\s+(?:something\s+new|new\s+ideas?)(?:\s+(?:on|about|from))?|propose\s+(?:new\s+)?(?:ideas?|hypothes[ie]s)(?:\s+(?:on|about|for))?)\s*",
+            "",
+            question.strip(),
+            flags=re.I,
+        ).strip(" ?.")
+        rep = deep_research.run_deep_research(self, target=topic or None, limit=max(8, len(docs) if docs else 8), top_pairs=4, docs=docs)
+        lines = [f"Deep research across **{len(rep['papers'])} papers** ({rep['sections_studied']} sections studied):"]
+        if rep["matches"]:
+            lines.append("\n### Matched chapters & evaluation")
+            for m in rep["matches"]:
+                ev = m["evaluation"]
+                lines.append(f"- **{explain.short_name(m['a']['title'])} ({m['a']['section']}, p. {m['a']['pages']})** ↔ **{explain.short_name(m['b']['title'])} ({m['b']['section']}, p. {m['b']['pages']})** ({ev['relation']}):")
+                for x in ev["agreements"][:1]:
+                    lines.append(f"  - Agree: {x}")
+                for x in ev["disagreements"][:1]:
+                    lines.append(f"  - Contrast: {x}")
+                lines.append(f"  - Stronger evidence: {ev['stronger_evidence']}")
+                for x in ev["uncovered_gaps"][:1]:
+                    lines.append(f"  - Gap: {x}")
+        else:
+            lines.append("\nNo strong cross-document section matches were found for this topic yet.")
+        if rep["hypotheses"]:
+            lines.append("\n### Candidate new ideas (inference: for team verification)")
+            for h in rep["hypotheses"]:
+                lines.append(f"- **{h['title']}:** {h['idea']} *How to test:* {h['how_to_test']}")
+        chat_sources = [
+            dict(
+                id=idx,
+                doc=s["doc"],
+                kind="note" if s["kind"] == "note" else "text",
+                page=s["page"],
+                page_end=s["page_end"],
+                section=s["section"],
+                text=s["text"],
+                image=None,
+                meta={},
+                title=s["title"],
+                domain=s["domain"],
+                score=1.0,
             )
-            return dict(answer=msg, sources=[], figures=[], doubts=[])
-
-        figures = [r for r in src if r["kind"] == "figure"]
-        if not self.brain.can_chat():
-            best = "\n\n".join(f"**[{i + 1}] {self.where(r)}**\n\n> {r['text'][:700]}" for i, r in enumerate(src[:4]))
-            return dict(
-                answer="*Search-only mode: no trained `pagelvo_model.pt` loaded yet (train from scratch with `python train.py --data dataset.zip` on Kaggle T4/CUDA). Best matching passages:*\n\n" + best,
-                sources=src,
-                figures=figures,
-                doubts=[],
-            )
-        shown = figures[:1]
-        top_src = src[:4]
-        asked = [t for t in dict.fromkeys(_tokens(question)) if t not in {"much", "many", "used", "evaluate", "find", "does", "make", "give", "tell", "show", "work"}]
-        hay_words = set(_tokens(" ".join(f"{r['title']} {r['section']} {r['text'][:700]}" for r in top_src)))
-        hits = sum(t in hay_words or (len(t) >= 5 and any(w.startswith(t[:5]) for w in hay_words)) for t in asked)
-        if len(asked) >= 3 and hits < max(2, len(asked) * 0.45):
-            return dict(answer="The source does not answer this.", sources=src, figures=figures, doubts=[])
-
-        context = "\n\n".join(f"[{i + 1}] {r['text'][:700]}" for i, r in enumerate(top_src))
-        prompt = f"{context}\n\nQuestion: {question}\nAnswer from the source and cite it."
-        answer = self.brain.generate(prompt, image_path=shown[0]["image"] if shown else None, max_new_tokens=128)
-        doubts = check(answer, src) if answer else [("empty", "no answer")]
-        if not answer or ("does not answer this" not in answer.lower() and (doubts or not re.search(r"\[\d+\]", answer) or not _is_coherent(answer, top_src))):
-            grounded = _best_grounded_answer(question, top_src)
-            if grounded:
-                answer = grounded
-                doubts = check(answer, src)
-        return dict(answer=answer, sources=src, figures=figures, doubts=doubts)
-
-    ASPECTS = dict(problem="problem motivation goal", method="method approach design algorithm we propose", data="dataset experiments setup workload measured",
-                   results="results show improvement performance accuracy", limits="limitation future work drawback assumption fails")
+            for idx, s in enumerate(rep["sources"], 1)
+        ]
+        return dict(answer="\n".join(lines), sources=chat_sources, figures=[], doubts=[], next=["Explain it more simply"], note=rep["disclaimer"], kind="deep", refused=False)
 
     def digest(self, doc):
         """One paper as problem / method / data / results / limits, each with its page."""
-        d = self.rows("select * from docs where id=?", doc)[0]
-        if d["digest"]:
-            return json.loads(d["digest"])
-        out = {}
-        for a, q in self.ASPECTS.items():
-            hits = self.search(q, [doc], 2)
-            if hits:
-                top = hits[0]
-                if self.brain.can_chat():
-                    txt = self.brain.generate(f"[1] {top['text'][:900]}\n\nQuestion: Summarise the {a} from this paper.\nAnswer from the source and cite it.", max_new_tokens=80)
-                    cited_txt = txt if re.search(r"\[\d+\]", txt or "") else f"{txt} [1]."
-                    if not txt or "does not answer this" in txt.lower() or check(cited_txt, [top]) or not _is_coherent(txt, [top]):
-                        txt = _best_grounded_answer(q, [top], cite=False)
-                else:
-                    txt = _best_grounded_answer(q, [top], cite=False)
-                out[a] = dict(text=txt or top["text"][:240], source=1, page=top["page"])
-            else:
-                out[a] = dict(text="not stated", source=0, page=1)
-        with self.lock, self.db:
-            self.db.execute("update docs set digest=? where id=?", (json.dumps(out), doc))
-        return out
+        saved = json.loads(self.rows("select digest from docs where id=?", doc)[0]["digest"] or "{}")
+        if saved.get("by") != "explain":        # digests saved before explain.py existed were one copied fragment each
+            saved = dict(by="explain", parts=explain.digest(self, doc))
+            with self.lock, self.db:
+                self.db.execute("update docs set digest=? where id=?", (json.dumps(saved), doc))
+        return saved["parts"]
 
+    def study_sections(self, doc=None, force=False, tell=lambda i, n, t: None):
+        return deep_research.study_sections(self, doc=doc, force=force, tell=tell)
+
+    def deep_research(self, target=None, limit=8, top_pairs=5, docs=None):
+        return deep_research.run_deep_research(self, target=target, limit=limit, top_pairs=top_pairs, docs=docs)
     def _pick_papers(self, target=None, limit=8):
-        """Select distinct papers by domain name, topic search, or library order."""
         if target:
             by_dom = self.rows("select id, title, domain from docs where domain=? order by added desc limit ?", target, limit)
             if by_dom:
@@ -793,12 +835,13 @@ class Library:
                     sources.append(dict(title=p["title"], domain=p["domain"], page=entry.get("page", 1), kind=kind))
                     bucket.append(f"{txt.rstrip('.')} [{idx}].")
             lim_hits = self.search(f"{target or ''} limitation failure drawback assumption open problem", [p["id"]], k=3)
-            for h in lim_hits[:1]:
-                sent = _best_grounded_answer("limitation failure drawback assumption vulnerability challenge", [h], cite=False)
+            for h in lim_hits:
+                sent = explain.excerpt(self, target, [h], "limit")
                 if sent and len(_tokens(sent)) >= 5 and not _is_boilerplate(sent) and not any(sent[:40] in x for x in loopholes):
                     idx = len(sources) + 1
                     sources.append(dict(title=p["title"], domain=p["domain"], page=h["page"], kind="excerpt"))
                     loopholes.append(f"{sent.rstrip('.')} [{idx}].")
+                    break
         return dict(scope=target or "library", papers=papers, patterns=patterns, gaps=loopholes, sources=sources)
 
     def plan(self, goal, limit=6):
@@ -815,12 +858,12 @@ class Library:
                 continue
             if r["doc"] in seen_docs:
                 continue
-            seen_docs.add(r["doc"])
-            sent = _best_grounded_answer(f"{goal} method approach architecture defense", [r], cite=False)
+            sent = explain.excerpt(self, goal, [r], "ways")
             if sent and len(_tokens(sent)) >= 5 and not _is_boilerplate(sent):
                 idx = len(sources) + 1
                 sources.append(dict(title=r["title"], domain=r["domain"], page=r["page"], kind="method"))
                 approaches.append(f"{sent.rstrip('.')} [{idx}].")
+                seen_docs.add(r["doc"])
             if len(approaches) >= limit:
                 break
         return dict(
@@ -837,61 +880,14 @@ def _is_boilerplate(text):
     return bool(re.search(r"did you describe|thank .{0,40} for (?:review|comments)|broader impact|checklist|\[yes\]|\[no\]|\[n/a\]", text, re.I))
 
 
-def _is_coherent(answer, sources):
-    """Reject word-salad, repetitive loops, or fragment answers before returning them."""
-    plain = re.sub(r"\[[\d,\s]+\]", "", answer)
-    words = re.findall(r"[A-Za-z0-9]{2,}", plain.lower())
-    if len(words) < 5:
-        return False
-    counts = {}
-    for w in words:
-        if len(w) >= 4 and w not in STOP:
-            counts[w] = counts.get(w, 0) + 1
-            if counts[w] >= 3:
-                return False
-    src_words = re.findall(r"[A-Za-z0-9]{2,}", " ".join(r["text"] for r in sources).lower())
-    src_bigrams = set(zip(src_words, src_words[1:]))
-    ans_bigrams = list(zip(words, words[1:]))
-    return not ans_bigrams or sum(bg in src_bigrams for bg in ans_bigrams) >= max(1, len(ans_bigrams) * 0.25)
-
-
-def _best_grounded_answer(question, sources, cite=True):
-    """Pick up to two sentences from retrieved sources that best match question terms."""
-    q_toks = set(_tokens(question))
-    candidates = []
-    for idx, r in enumerate(sources, 1):
-        clean = re.sub(r"\s+", " ", r["text"]).strip()
-        for s in re.split(r"(?<=[.!?])\s+", clean):
-            s = s.strip()
-            if len(s.split()) < 6 or len(s) > 320 or s[-1] not in ".!?" or _is_boilerplate(s):
-                continue
-            s_toks = set(_tokens(s))
-            overlap = len(q_toks & s_toks)
-            if overlap > 0:
-                score = overlap + (0.2 if idx == 1 else 0.0)
-                candidates.append((score, -idx, s, idx))
-    if not candidates:
-        return f"{sources[0]['text'][:280].rsplit('.', 1)[0].strip()} [1]." if cite else sources[0]["text"][:260].rsplit(".", 1)[0].strip() + "."
-    candidates.sort(key=lambda x: (-x[0], -x[1]))
-    chosen, seen = [], set()
-    for _, _, s, idx in candidates:
-        if s in seen:
-            continue
-        seen.add(s)
-        chosen.append(f"{s.rstrip('.!?')} [{idx}]." if cite else s)
-        if len(chosen) >= 2:
-            break
-    return " ".join(chosen)
-
-
 def check(answer, sources):
     """Mechanical fact check: each sentence must cite a source, and its numbers and key words must occur in that source."""
     doubts = []
     body = re.sub(r"([.!?])\s*((?:\[\d+(?:\s*,\s*\d+)*\]\s*)+)", r" \2\1 ", answer)
-    for s in re.split(r"(?<=[.!?])\s+(?=[^a-z\s])|\n+", body):
+    for s in re.split(r"(?<=[.!?])(?<!\bal\.)(?<!e\.g\.)(?<!i\.e\.)(?<!\bcf\.)(?<!\bvs\.)(?<!\bSec\.)(?<!\bFig\.)(?<!\bEq\.)(?<!\bApp\.)(?<!\b[A-Z]\.)\s+(?=[^a-z\s])|\n+", body):
         s = s.strip(" -*#>")
         plain = re.sub(r"\[[\d,\s]+\]", "", s)
-        if len(_tokens(plain)) < 4 or s.endswith(":") or re.search(r"inference:|does not cover|not (?:stated|contain|covered|mentioned)", s, re.I):
+        if len(_tokens(plain)) < 4 or s.endswith(":") or re.search(r"inference:|^(?:Also|Words) printed in the picture|^The pictures I do have|does not cover|not (?:stated|contain|covered|mentioned)", s, re.I):
             continue
         cited = [int(n) - 1 for g in re.findall(r"\[([\d,\s]+)\]", s) for n in re.findall(r"\d+", g)]
         cited = [sources[n] for n in cited if 0 <= n < len(sources)]
@@ -899,7 +895,7 @@ def check(answer, sources):
             doubts.append((plain.strip(), "no source given"))
             continue
         text = " ".join(f"{r['text']} {r['section']} {r['title']}" for r in cited).lower().replace(",", "")
-        missing = [n for n in re.findall(r"\d+(?:\.\d+)?", plain.replace(",", "")) if not re.search(rf"(?<![\d.]){re.escape(n)}(?!\d)", text)]
+        missing = [n for n in re.findall(r"\d*\.?\d+", plain.replace(",", "")) if not re.search(rf"(?<![\d.]){re.escape(n)}(?!\d)", text)]
         if missing:
             seen = any(r["kind"] == "figure" for r in cited)
             doubts.append((plain.strip(), f"{', '.join(missing)} " + ("is not printed with the cited figure, check the picture" if seen else "is not on the cited page")))
@@ -978,11 +974,35 @@ if __name__ == "__main__":
         )
     elif cmd == "ask":
         r = lib.ask(arg)
-        print(r["answer"], "\n")
+        pictures = {f["id"]: f["image"] for f in r["figures"]}
+        print(re.sub(r"\(figure:(\d+)\)", lambda m: f"({pictures[int(m[1])]})", r["answer"]), "\n")
         for i, s in enumerate(r["sources"]):
             print(f"[{i + 1}] {lib.where(s)}" + (f"  {s['image']}" if s["kind"] == "figure" else ""))
         for s, why in r["doubts"]:
             print(f"CHECK THIS: {s} ({why})")
+    elif cmd == "sections":
+        n = lib.study_sections(doc=arg or None, force=True, tell=lambda i, m, t: print(f"[{i + 1}/{m}] {t}"))
+        print(f"Studied {n} sections/chapters.")
+    elif cmd == "deep":
+        rep = lib.deep_research(arg or None)
+        print(f"=== Deep Cross-Document Research ({rep['scope']}, {len(rep['papers'])} papers, {rep['sections_studied']} sections) ===")
+        print("\nMatched Chapters & Sections:")
+        for m in rep["matches"]:
+            ev = m["evaluation"]
+            print(f"\n* {m['a']['title']} ({m['a']['section']}, p. {m['a']['pages']}) <-> {m['b']['title']} ({m['b']['section']}, p. {m['b']['pages']}) [sim={m['similarity']:.2f}, rel={ev['relation']}]")
+            for a in ev["agreements"]:
+                print("   Agree:", a)
+            for d in ev["disagreements"]:
+                print("   Contrast:", d)
+            print("   Evidence:", ev["stronger_evidence"])
+            for g_item in ev["uncovered_gaps"]:
+                print("   Gap:", g_item)
+        print("\nCandidate New Ideas:")
+        for h in rep["hypotheses"]:
+            print(f"\n* {h['title']}\n   Idea: {h['idea']}\n   Reasoning: {h['reasoning']}\n   Test: {h['how_to_test']}")
+        print("\nSources:")
+        for i, s in enumerate(rep["sources"], 1):
+            print(f"[{i}] {s['title']} ({s['section']}), p. {s['page']}")
     elif cmd == "gaps":
         rep = lib.gaps(arg or None)
         print(f"=== Cross-paper Patterns & Loopholes ({rep['scope']}, {len(rep['papers'])} papers) ===")

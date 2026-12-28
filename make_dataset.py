@@ -17,6 +17,9 @@ from pathlib import Path
 
 from PIL import Image
 
+import deep_research
+import explain
+import model as mdl
 from brain import CREATOR, NAME, PURPOSE, SKILLS, Library, _tokens
 
 PER_PAPER = 60
@@ -87,7 +90,7 @@ def seed_examples():
             NO,
         ),
     ]
-    to_row = lambda p, a: dict(task="seed", image=None, fig_type="other", prompt=p, answer=a, paper=NAME, domain=None)
+    to_row = lambda p, a: dict(task="seed", image=None, fig_type="other", prompt=p, answer=a, paper=NAME, domain=None, rel_type=None, ev_score=None)
     return [to_row(p, a) for p, a in train_pairs], [to_row(p, a) for p, a in val_pairs]
 
 
@@ -125,6 +128,16 @@ def paper_text_examples(lib, doc_row, other_chunks):
                          f"Identify the domain of this excerpt from \"{doc_row['title']}\":\n{c['text'][:700]}",
                          doc_row["domain"]))
 
+    for c in random.sample(chunks, min(4, len(chunks))):
+        sents_c = sentences(c["text"])
+        if sents_c:
+            excerpt = " ".join(sents_c[:2])[:520]
+            simple = explain.plain(excerpt)
+            if simple and simple != excerpt:
+                rows.append(("plain", "other", None, None,
+                             f"[1] {excerpt}\n\nQuestion: Rewrite this in easy, plain language.\nAnswer from the source.",
+                             simple[:520]))
+
     for c in random.sample(chunks, min(QA_PASSAGES, len(chunks))):
         sents = sentences(c["text"])
         if not sents:
@@ -142,9 +155,127 @@ def paper_text_examples(lib, doc_row, other_chunks):
     return rows, retrieval
 
 
+def section_note_rows(lib, doc_row):
+    """Turn persisted chapter/section notes into structured extraction training rows."""
+    notes = lib.rows(
+        "select section, page_start, claims, methods, results, limits, plain_summary, evidence_score from section_notes where doc=? order by page_start, id",
+        doc_row["id"],
+    )
+    rows = []
+    for n in random.sample(notes, min(8, len(notes))):
+        src_parts = [x for x in (n["claims"], n["methods"], n["results"], n["limits"]) if x]
+        if not src_parts:
+            continue
+        raw_src = " ".join(src_parts)[:750]
+        note_ans = (
+            f"Section {n['section']} (p. {n['page_start']}): "
+            f"Claims: {(n['claims'] or 'not stated')[:180]}. "
+            f"Method: {(n['methods'] or 'not stated')[:180]}. "
+            f"Limits: {(n['limits'] or 'not stated')[:180]}."
+        )
+        rows.append((
+            "section_notes", "other", None, None,
+            f"[1] {raw_src}\n\nQuestion: Extract the main claim, method, results, and limits in simple words.\nAnswer from the source.",
+            note_ans[:520],
+        ))
+    return rows
+
+
+def cross_doc_research_rows(lib, doc_ids, domain_map, title_map):
+    """Build cross-document section matching, relation evaluation, and hypothesis training rows."""
+    if len(doc_ids) < 2:
+        return [], []
+    marks = ",".join("?" * len(doc_ids))
+    notes = lib.rows(
+        f"select doc, section, page_start, claims, methods, results, limits, keywords, evidence_score from section_notes where doc in ({marks})",
+        *doc_ids,
+    )
+    for n in notes:
+        n["_kw"] = set(json.loads(n["keywords"] or "[]"))
+    rows, ret_pairs = [], []
+    matched_pairs, unmatched_pairs = [], []
+    sample_notes = random.sample(notes, min(140, len(notes)))
+    for i in range(len(sample_notes)):
+        for j in range(i + 1, len(sample_notes)):
+            a, b = sample_notes[i], sample_notes[j]
+            if a["doc"] == b["doc"]:
+                continue
+            shared = a["_kw"] & b["_kw"]
+            if len(shared) >= 3:
+                matched_pairs.append((len(shared), shared, a, b))
+            elif not shared and len(unmatched_pairs) < 40:
+                unmatched_pairs.append((a, b))
+    matched_pairs.sort(key=lambda x: -x[0])
+
+    for _, shared, a, b in matched_pairs[:60]:
+        ta = f"{a['section']}: {(a['methods'] or a['claims'])[:320]} {(a['limits'] or '')[:160]}".strip()
+        tb = f"{b['section']}: {(b['methods'] or b['claims'])[:320]} {(b['limits'] or '')[:160]}".strip()
+        if not ta or not tb:
+            continue
+        ret_pairs.append(dict(query=f"{a['section']} {' '.join(sorted(shared)[:5])}", passage=f"{b['section']}\n{tb}", doc=b["doc"]))
+        if (a["methods"] and b["limits"]) or (b["methods"] and a["limits"]):
+            rel = "disagree" if deep_research.CONTRAST_RE.search(f"{a['limits']} {b['limits']}") and random.random() < 0.4 else "complementary"
+        else:
+            rel = "agree"
+        stronger = title_map[a["doc"]] if a["evidence_score"] >= b["evidence_score"] else title_map[b["doc"]]
+        ans_eval = (
+            f"Relation: {rel} on {', '.join(sorted(shared)[:3])}. "
+            f"Stronger evidence: {explain.short_name(stronger)}. "
+            f"Gap: {explain.plain((b['limits'] or a['limits'] or 'quantitative comparison needed')[:180])}."
+        )
+        rows.append(dict(
+            task="compare_rel",
+            image=None,
+            fig_type="other",
+            prompt=f"[1] {ta[:420]}\n[2] {tb[:420]}\n\nQuestion: Compare [1] and [2] for agreement, conflict, or gap.\nAnswer from the source.",
+            answer=ans_eval[:520],
+            paper=title_map[a["doc"]],
+            domain=domain_map.get(a["doc"]),
+            rel_type=rel,
+            ev_score=max(a["evidence_score"], b["evidence_score"]),
+        ))
+        if (a["methods"] and b["limits"]) or (b["methods"] and a["limits"]):
+            sm, sg = (a, b) if (a["methods"] and b["limits"]) else (b, a)
+            idea = (
+                f"Apply {explain.plain(sm['methods'][:180]).rstrip('.')} [1] to resolve "
+                f"{explain.plain(sg['limits'][:180]).rstrip('.')} [2]. "
+                f"Test on {sg['section']} baseline with {sm['section']} method."
+            )
+            rows.append(dict(
+                task="hypothesis",
+                image=None,
+                fig_type="other",
+                prompt=f"[1] {sm['methods'][:400]}\n[2] {sg['limits'][:400]}\n\nQuestion: Propose a new testable research idea bridging [1] and [2] in simple language.",
+                answer=idea[:520],
+                paper=title_map[sm["doc"]],
+                domain=domain_map.get(sm["doc"]),
+                rel_type="complementary",
+                ev_score=round(0.5 * (sm["evidence_score"] + sg["evidence_score"]), 4),
+            ))
+
+    for a, b in unmatched_pairs[:25]:
+        ta = f"{a['section']}: {(a['methods'] or a['claims'])[:320]}".strip()
+        tb = f"{b['section']}: {(b['methods'] or b['claims'])[:320]}".strip()
+        if not ta or not tb:
+            continue
+        rows.append(dict(
+            task="compare_rel",
+            image=None,
+            fig_type="other",
+            prompt=f"[1] {ta[:400]}\n[2] {tb[:400]}\n\nQuestion: Compare [1] and [2] for agreement, conflict, or gap.\nAnswer from the source.",
+            answer="Relation: unrelated. The two passages address different topics with no direct overlap.",
+            paper=title_map[a["doc"]],
+            domain=domain_map.get(a["doc"]),
+            rel_type="unrelated",
+            ev_score=round(0.5 * (a["evidence_score"] + b["evidence_score"]), 4),
+        ))
+    return rows, ret_pairs
+
+
 def main(out="dataset.zip"):
     random.seed(7)
     lib = Library()
+    lib.study_sections()
     growth = lib.evaluate()
     docs = lib.rows("select id,title,abstract,domain,taught from docs")
     all_domains = sorted({d["domain"] for d in docs if d["domain"] and d["domain"] != "new domain"})
@@ -167,7 +298,8 @@ def main(out="dataset.zip"):
             others = [r["text"] for r in lib.rows("select text from items where kind='text' and doc<>? and length(text)>250 order by id", d["id"])]
             others = random.sample(others, min(40, len(others)))
             t_rows, r_pairs = paper_text_examples(lib, d, others)
-            rows += t_rows
+            s_rows = section_note_rows(lib, d)
+            rows += t_rows + s_rows
             retrieval_pairs += r_pairs
             twins = [r for r in rows if r[0] in ("qa", "abstain")]  # already capped, and must stay balanced
             rest = [r for r in rows if r[0] not in ("qa", "abstain")]
@@ -184,8 +316,9 @@ def main(out="dataset.zip"):
                     im.save(buf, "JPEG", quality=90)
                     z.writestr(name, buf.getvalue())
                 dom_label = d["domain"] if d["domain"] in all_domains else None
+                ev_score = deep_research.heuristic_evidence_score(prompt) if task in ("qa", "section_notes", "plain", "abstract", "domain") else None
                 papers.setdefault(d["id"], []).append(
-                    dict(task=task, image=name, fig_type=fig_type, prompt=prompt, answer=answer, paper=d["title"], domain=dom_label)
+                    dict(task=task, image=name, fig_type=fig_type, prompt=prompt, answer=answer, paper=d["title"], domain=dom_label, rel_type=None, ev_score=ev_score)
                 )
                 count[task] = count.get(task, 0) + 1
                 corpus.append(prompt + "\n" + answer)
@@ -210,6 +343,17 @@ def main(out="dataset.zip"):
             sets["val" if held else "train"] += papers[doc]
 
         retrieval_pairs = [r for r in retrieval_pairs if r["doc"] not in held_docs]  # the exam papers stay unseen
+        domain_map = {d["id"]: (d["domain"] if d["domain"] in all_domains else None) for d in docs}
+        title_map = {d["id"]: d["title"] for d in docs}
+        train_docs = [d["id"] for d in docs if d["id"] not in held_docs]
+        cross_train, cross_ret = cross_doc_research_rows(lib, train_docs, domain_map, title_map)
+        cross_val, _ = cross_doc_research_rows(lib, sorted(held_docs), domain_map, title_map)
+        sets["train"] += cross_train
+        sets["val"] += cross_val[:30]
+        retrieval_pairs += cross_ret
+        for r in cross_train + cross_val[:30]:
+            count[r["task"]] = count.get(r["task"], 0) + 1
+            corpus.append(r["prompt"] + "\n" + r["answer"])
         passages = [
             dict(title=d["title"], sents=[dict(text=s, kw=list(dict.fromkeys(_tokens(s)))) for s in sentences(c)])
             for d in docs if d["id"] not in held_docs
@@ -217,7 +361,7 @@ def main(out="dataset.zip"):
         ]
         passages = [p for p in passages if p["sents"]]
 
-        steps = max(growth["train_steps"], min(4000, len(sets["train"]) * 2))
+        steps = max(growth["train_steps"], min(5000, len(sets["train"]) * 2))
         manifest = dict(
             name=NAME,
             creator=CREATOR,
@@ -235,6 +379,8 @@ def main(out="dataset.zip"):
             n_heads=growth["n_heads"],
             d_ff=growth["d_ff"],
             vocab_cap=growth["vocab_cap"],
+            max_len=mdl.stage_config(growth["stage"])["max_len"],
+            has_research_tasks=True,
             recommended_steps=steps,
             domains=all_domains,
             domain_acc=growth["domain_acc"],

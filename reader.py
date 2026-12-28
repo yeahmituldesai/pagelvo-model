@@ -47,8 +47,13 @@ def ocr_lines(png: bytes):
             for b, t, s in zip(r.boxes, r.txts, r.scores) if s > 0.5]
 
 
+def mend(s):
+    """Undo what some PDF fonts do to words: they decode the letter pairs fi and fl as ® and ¯."""
+    return re.sub(r"¯(?=[a-z]{2})", "fl", re.sub(r"®(?=[a-z])", "fi", s))
+
+
 def _clean(s):
-    s = s.replace("\u00ad", "").replace("ﬁ", "fi").replace("ﬂ", "fl").replace("ﬀ", "ff").replace("ﬃ", "ffi").replace("ﬄ", "ffl")
+    s = mend(s).replace("\u00ad", "").replace("ﬁ", "fi").replace("ﬂ", "fl").replace("ﬀ", "ff").replace("ﬃ", "ffi").replace("ﬄ", "ffl")
     s = re.sub(r"[\x00-\x08\x0b-\x1f\ufffd]", " ", s)
     return re.sub(r"\s+", " ", re.sub(r"(\w)-\s*\n\s*([a-z])", r"\1\2", s)).strip()
 

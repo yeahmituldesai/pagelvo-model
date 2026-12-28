@@ -27,14 +27,16 @@ FIGURE_TYPES = [
     "scatter plot", "other chart", "table", "equation or proof", "code", "photo",
     "map", "schematic or circuit", "geometric drawing", "other",
 ]
+RELATION_TYPES = ["unrelated", "agree", "disagree", "complementary"]
 
 # Architecture ladder: (stage, name, min_docs, min_pages, min_eval, d_model, n_enc, n_dec, n_heads, d_ff, vocab_cap, steps)
 MODEL_STAGES = [
-    (0, "Seed",       0,   0,   0.00, 128, 2, 2, 4,  384,  1024,  500),
-    (1, "Sprout",     1,   1,   0.00, 192, 3, 3, 4,  576,  3072,  600),
-    (2, "Apprentice", 5,   30,  0.45, 256, 4, 4, 8,  1024, 6144,  1200),
-    (3, "Researcher", 20,  150, 0.55, 384, 6, 6, 8,  1536, 12288, 2400),
-    (4, "Specialist", 50,  400, 0.65, 512, 8, 8, 8,  2048, 20480, 4000),
+    (0, "Seed",         0,   0,   0.00, 128, 2, 2, 4,  384,  1024,  500),
+    (1, "Sprout",       1,   1,   0.00, 192, 3, 3, 4,  576,  3072,  600),
+    (2, "Apprentice",   5,   30,  0.45, 256, 4, 4, 8,  1024, 6144,  1200),
+    (3, "Researcher",  20,  150,  0.55, 384, 6, 6, 8,  1536, 12288, 2400),
+    (4, "Specialist",  50,  400,  0.65, 512, 8, 8, 8,  2048, 20480, 4000),
+    (5, "DeepResearch", 50, 400,  0.70, 512, 8, 8, 8,  2048, 24576, 5000),
 ]
 
 SPECIAL_TOKENS = ["<pad>", "<bos>", "<eos>", "<cls>", "<sep>"]
@@ -56,9 +58,10 @@ def stage_config(stage_idx):
         d_ff=s[9],
         vocab_cap=s[10],
         train_steps=s[11],
-        max_len=384,
+        max_len=512 if s[0] >= 5 else 384,
         img_size=128,
         num_fig_types=len(FIGURE_TYPES),
+        num_rel_types=len(RELATION_TYPES),
     )
 
 
@@ -177,12 +180,19 @@ class PagelvoTokenizer:
         return ids[:max_len] if max_len else ids
 
     def encode_prompt(self, text, max_len):
-        """[CLS] passage [SEP] question. An overlong prompt loses the end of its passage, never the question."""
+        """[CLS] passage [SEP] question. Preserves the question and balances [1]/[2] when comparing two passages."""
         passage, mark, question = text.rpartition("\n\nQuestion:")
         if not mark:
             return [CLS_ID] + self.encode(text, max_len=max_len - 1)
         q = self.encode(mark.strip() + question, max_len=max_len // 2)
-        return [CLS_ID] + self.encode(passage, max_len=max_len - len(q) - 2) + [SEP_ID] + q
+        budget = max(16, max_len - len(q) - 2)
+        part1, sep2, part2 = passage.partition("\n[2] ")
+        if sep2:
+            half = max(8, budget // 2)
+            p_ids = self.encode(part1, max_len=half) + self.encode(sep2 + part2, max_len=budget - half)
+        else:
+            p_ids = self.encode(passage, max_len=budget)
+        return [CLS_ID] + p_ids + [SEP_ID] + q
 
     def decode(self, ids):
         buf = bytearray()
@@ -319,6 +329,8 @@ if HAS_TORCH:
             self.fig_head = nn.Linear(d, cfg["num_fig_types"])
             self.dom_head = nn.Linear(d, self.cfg["num_domains"])
             self.ans_head = nn.Linear(d, 1)  # training signal only: does the passage answer the question?
+            self.rel_head = nn.Linear(d, cfg.get("num_rel_types", len(RELATION_TYPES)))
+            self.ev_head = nn.Linear(d, 1)   # empirical evidence strength score in [0, 1]
 
         def param_count(self):
             return sum(p.numel() for p in self.parameters())
@@ -374,11 +386,21 @@ if HAS_TORCH:
             probs = probs.scatter_add(2, src_ids.unsqueeze(1).expand(B, Tt, text_len), copy_w)
             return probs, h
 
-        def forward(self, src_ids, dec_ids, images=None):
+        def forward(self, src_ids, dec_ids, images=None, return_research=False):
             enc_out, full_pad, _ = self.encode(src_ids, images=images)
             probs, _ = self.decode_probs(dec_ids, enc_out, full_pad, src_ids, src_ids.shape[1])
             cls_rep = enc_out[:, 0]
-            return probs, self.fig_head(cls_rep), self.dom_head(cls_rep), self.ans_head(cls_rep).squeeze(-1)
+            base = (probs, self.fig_head(cls_rep), self.dom_head(cls_rep), self.ans_head(cls_rep).squeeze(-1))
+            if return_research:
+                return base + (self.rel_head(cls_rep), self.ev_head(cls_rep).squeeze(-1))
+            return base
+
+        @torch.no_grad()
+        def score_research(self, src_ids):
+            self.eval()
+            enc_out, _, _ = self.encode(src_ids)
+            cls_rep = enc_out[:, 0]
+            return self.rel_head(cls_rep), torch.sigmoid(self.ev_head(cls_rep).squeeze(-1))
 
         @torch.no_grad()
         def generate(self, src_ids, images=None, max_new_tokens=96, rep_penalty=1.2, no_repeat_ngram=3):
@@ -439,7 +461,12 @@ if HAS_TORCH:
             self.tokenizer = PagelvoTokenizer.from_state_dict(ckpt["tokenizer"])
             self.domains = ckpt.get("domains", [])
             self.model = PagelvoNet(ckpt["cfg"], self.tokenizer.vocab_size, max(2, len(self.domains))).to(self.device)
-            self.model.load_state_dict(ckpt["state_dict"])
+            res = self.model.load_state_dict(ckpt["state_dict"], strict=False)
+            research_keys = {"rel_head.weight", "rel_head.bias", "ev_head.weight", "ev_head.bias"}
+            bad_missing = [k for k in res.missing_keys if k not in research_keys]
+            if bad_missing or res.unexpected_keys:
+                raise RuntimeError(f"Incompatible state_dict (missing={bad_missing}, unexpected={res.unexpected_keys})")
+            self.has_research_heads = not res.missing_keys and bool(self.meta.get("has_research_heads", True))
             self.model.eval()
 
         def param_count(self):
@@ -465,6 +492,29 @@ if HAS_TORCH:
             img = image_to_tensor(image_path, self.model.cfg["img_size"]).unsqueeze(0).to(self.device) if image_path else None
             out = self.model.generate(src, images=img, max_new_tokens=max_new_tokens)[0].tolist()
             return self.tokenizer.decode(out)
+
+        @torch.no_grad()
+        def classify_relation(self, text_a, text_b):
+            prompt = (
+                f"[1] {text_a[:900]}\n[2] {text_b[:900]}\n\n"
+                "Question: Compare [1] and [2] for agreement, conflict, or gap.\nAnswer from the source."
+            )
+            toks = self.tokenizer.encode_prompt(prompt, self.model.cfg["max_len"])
+            src = torch.tensor([toks], device=self.device, dtype=torch.long)
+            rel_logits, _ = self.model.score_research(src)
+            probs = F.softmax(rel_logits[0], dim=-1).cpu().tolist()
+            idx = int(max(range(len(probs)), key=lambda i: probs[i]))
+            return dict(
+                label=RELATION_TYPES[idx],
+                probs={name: round(float(p), 4) for name, p in zip(RELATION_TYPES, probs)},
+            )
+
+        @torch.no_grad()
+        def score_evidence(self, text):
+            toks = self.tokenizer.encode_prompt(f"[1] {text[:1200]}\n\nQuestion: Evaluate empirical evidence strength.", self.model.cfg["max_len"])
+            src = torch.tensor([toks], device=self.device, dtype=torch.long)
+            _, ev_prob = self.model.score_research(src)
+            return float(ev_prob[0].item())
 
         @torch.no_grad()
         def analyse_figure(self, prompt, image_path):

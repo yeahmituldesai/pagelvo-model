@@ -34,6 +34,23 @@ MIN_ABSTAIN = 0.8     # gate: refuse at least this share of unanswerable exam qu
 MIN_ANSWERED = 0.8    # ...while still answering at least this share of the answerable ones
 
 FIG_TO_ID = {t: i for i, t in enumerate(mdl.FIGURE_TYPES)}
+REL_TO_ID = {t: i for i, t in enumerate(mdl.RELATION_TYPES)}
+
+
+def _stratified_val(rows, limit=48):
+    """Pick an evaluation subset balanced across all tasks instead of slicing a shuffled list."""
+    by_task = defaultdict(list)
+    for r in rows:
+        by_task[r["task"]].append(r)
+    picked, idx = [], 0
+    while len(picked) < limit and any(idx < len(v) for v in by_task.values()):
+        for k in sorted(by_task):
+            if idx < len(by_task[k]):
+                picked.append(by_task[k][idx])
+                if len(picked) >= limit:
+                    break
+        idx += 1
+    return picked
 
 
 def _load_jsonl(path):
@@ -76,6 +93,16 @@ def evaluate_exam(net, tok, cfg, data_dir, device, rows):
         extra["refused_ok"] = sum(refused["abstain"]) / len(refused["abstain"])
     if refused["qa"]:
         extra["answered_ok"] = 1 - sum(refused["qa"]) / len(refused["qa"])
+    rel_rows = [r for r in rows if r.get("rel_type") in REL_TO_ID]
+    if rel_rows:
+        rel_ok = 0
+        for r in rel_rows:
+            toks = tok.encode_prompt(r["prompt"], cfg["max_len"])
+            src = torch.tensor([toks], device=device, dtype=torch.long)
+            rel_logits, _ = net.score_research(src)
+            if int(rel_logits[0].argmax().item()) == REL_TO_ID[r["rel_type"]]:
+                rel_ok += 1
+        extra["rel_acc"] = rel_ok / len(rel_rows)
     scores = extra | {t: sum(v) / len(v) for t, v in by.items()} | {"all": sum(sum(v) for v in by.values()) / max(1, len(rows)), "identity_ok": id_ok}
     return said, scores, id_reply
 
@@ -127,40 +154,50 @@ def _encoded(row, key, tok, text, max_len):
     return row[key]
 
 
-def _make_seq_batch(rows, tok, cfg, data_dir, dom_to_id, device):
-    srcs, decs, tgts, imgs, has_img, fig_y, dom_y = [], [], [], [], False, [], []
+def _make_seq_batch(rows, tok, cfg, data_dir, dom_to_id, device, fixed_pad=False):
+    srcs, decs, tgts, imgs, has_img, fig_y, dom_y, rel_y, ev_y = [], [], [], [], False, [], [], [], []
     for r in rows:
         s = _encoded(r, "_src", tok, r["prompt"], cfg["max_len"])
-        a = _encoded(r, "_ans", tok, r["answer"], 140)
+        a = _encoded(r, "_ans", tok, r["answer"], 160)
         srcs.append(s)
         decs.append([mdl.BOS_ID] + a)
         tgts.append(a + [mdl.EOS_ID])
         fig_y.append(FIG_TO_ID.get(r.get("fig_type", "other"), len(mdl.FIGURE_TYPES) - 1))
         dom_y.append(dom_to_id.get(r.get("domain"), -100))
+        rel_y.append(REL_TO_ID.get(r.get("rel_type"), -100))
+        ev_y.append(-1.0 if r.get("ev_score") is None else float(r["ev_score"]))
         if r.get("image"):
             has_img = True
             imgs.append(mdl.image_to_tensor(data_dir / r["image"], cfg["img_size"]))
         else:
             imgs.append(torch.zeros(3, cfg["img_size"], cfg["img_size"]))
-    ls, lt = max(len(x) for x in srcs), max(len(x) for x in tgts)
-    src_t = torch.tensor([x + [mdl.PAD_ID] * (ls - len(x)) for x in srcs], device=device, dtype=torch.long)
-    dec_t = torch.tensor([x + [mdl.PAD_ID] * (lt - len(x)) for x in decs], device=device, dtype=torch.long)
-    tgt_t = torch.tensor([x + [mdl.PAD_ID] * (lt - len(x)) for x in tgts], device=device, dtype=torch.long)
+    ls = cfg["max_len"] if fixed_pad else max(len(x) for x in srcs)
+    lt = 161 if fixed_pad else max(len(x) for x in tgts)
+    src_t = torch.tensor([x[:ls] + [mdl.PAD_ID] * max(0, ls - len(x)) for x in srcs], device=device, dtype=torch.long)
+    dec_t = torch.tensor([x[:lt] + [mdl.PAD_ID] * max(0, lt - len(x)) for x in decs], device=device, dtype=torch.long)
+    tgt_t = torch.tensor([x[:lt] + [mdl.PAD_ID] * max(0, lt - len(x)) for x in tgts], device=device, dtype=torch.long)
     img_t = torch.stack(imgs).to(device) if has_img else None
-    return src_t, dec_t, tgt_t, img_t, torch.tensor(fig_y, device=device), torch.tensor(dom_y, device=device)
-
-
-def _make_ret_batch(rows, tok, cfg, device):
-    qs = [[mdl.CLS_ID] + _encoded(r, "_q", tok, "Query: " + r["query"], 64) for r in rows]
-    ps = [[mdl.CLS_ID] + _encoded(r, "_p", tok, r["passage"], cfg["max_len"] - 1) for r in rows]
-    lq, lp = max(len(x) for x in qs), max(len(x) for x in ps)
     return (
-        torch.tensor([x + [mdl.PAD_ID] * (lq - len(x)) for x in qs], device=device, dtype=torch.long),
-        torch.tensor([x + [mdl.PAD_ID] * (lp - len(x)) for x in ps], device=device, dtype=torch.long),
+        src_t, dec_t, tgt_t, img_t,
+        torch.tensor(fig_y, device=device),
+        torch.tensor(dom_y, device=device),
+        torch.tensor(rel_y, device=device),
+        torch.tensor(ev_y, device=device, dtype=torch.float32),
     )
 
 
-def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, steps_override=None, seed=7):
+def _make_ret_batch(rows, tok, cfg, device, fixed_pad=False):
+    qs = [[mdl.CLS_ID] + _encoded(r, "_q", tok, "Query: " + r["query"], 64) for r in rows]
+    ps = [[mdl.CLS_ID] + _encoded(r, "_p", tok, r["passage"], cfg["max_len"] - 1) for r in rows]
+    lq = 65 if fixed_pad else max(len(x) for x in qs)
+    lp = cfg["max_len"] if fixed_pad else max(len(x) for x in ps)
+    return (
+        torch.tensor([x[:lq] + [mdl.PAD_ID] * max(0, lq - len(x)) for x in qs], device=device, dtype=torch.long),
+        torch.tensor([x[:lp] + [mdl.PAD_ID] * max(0, lp - len(x)) for x in ps], device=device, dtype=torch.long),
+    )
+
+
+def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, steps_override=None, seed=7, grad_accum=1, tpu=False):
     random.seed(seed)
     torch.manual_seed(seed)
     data_path = Path(data_path)
@@ -174,7 +211,13 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
     stage = manifest["stage"] if stage_override is None else stage_override
     cfg = mdl.stage_config(stage)
     steps = int(steps_override or manifest.get("recommended_steps", cfg["train_steps"]))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    xm = None
+    if tpu:
+        import torch_xla.core.xla_model as xm
+        device = xm.xla_device()
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     train_rows = _load_jsonl(data_dir / "train.jsonl")
     val_rows = _load_jsonl(data_dir / "val.jsonl")
@@ -188,7 +231,7 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
         old_ckpt = torch.load(resume, map_location="cpu", weights_only=False)
         tok = mdl.PagelvoTokenizer.from_state_dict(old_ckpt["tokenizer"]).grow(corpus, cfg["vocab_cap"])
         old_net = mdl.PagelvoNet(old_ckpt["cfg"], old_ckpt["cfg"]["vocab_size"], max(2, len(old_ckpt.get("domains", []))))
-        old_net.load_state_dict(old_ckpt["state_dict"])
+        old_net.load_state_dict(old_ckpt["state_dict"], strict=False)
         net = mdl.PagelvoNet(cfg, tok.vocab_size, max(2, len(domains))).grow_from(old_net).to(device)
         print(f"Expanded PagelvoNet: {old_net.param_count():,} -> {net.param_count():,} params (Stage {cfg['stage']}: {cfg['stage_name']})")
     else:
@@ -196,7 +239,7 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
         net = mdl.PagelvoNet(cfg, tok.vocab_size, max(2, len(domains))).to(device)
         print(f"Initialized PagelvoNet from scratch: {net.param_count():,} params (Stage {cfg['stage']}: {cfg['stage_name']}, device={device})")
 
-    questions = val_rows[:40]
+    questions = _stratified_val(val_rows, limit=48)
     _, score_before, id_before = evaluate_exam(net, tok, cfg, data_dir, device, questions)
     print("Exam before:", {k: round(v, 3) for k, v in score_before.items()})
 
@@ -208,32 +251,43 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: (s + 1) / warmup if s < warmup else 0.5 * (1 + math.cos(math.pi * (s - warmup) / max(1, steps - warmup)))
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    use_cuda_amp = device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_cuda_amp)
 
     seed_rows = [r for r in train_rows if r["task"] == "seed"]
     abstain_rows = [r for r in train_rows if r["task"] == "abstain"]
+    deep_tasks = {"section_notes", "plain", "compare_rel", "hypothesis"}
+    deep_rows = [r for r in train_rows if r["task"] in deep_tasks]
     pdf_rows = [r for r in train_rows if r["task"] not in ("seed", "abstain")]
-    other_rows = [r for r in pdf_rows if r["task"] != "qa"]
-    n_seed = max(1, round(batch_size * SEED_SHARE)) if pdf_rows and seed_rows else 0
-    n_abstain = max(1, round(batch_size * ABSTAIN_SHARE)) if n_seed and abstain_rows else 0
+    other_rows = [r for r in pdf_rows if r["task"] not in ({"qa"} | deep_tasks)]
+    n_seed = max(1, round(batch_size * 0.2)) if pdf_rows and seed_rows else 0
+    n_abstain = max(1, round(batch_size * 0.2)) if n_seed and abstain_rows else 0
+    n_deep = max(1, round(batch_size * 0.25)) if n_seed and deep_rows else 0
+    grad_accum = max(1, int(grad_accum))
 
     net.train()
+    opt.zero_grad(set_to_none=True)
     for step in range(1, steps + 1):
         if n_seed:
             batch = random.choices(seed_rows, k=n_seed)
             if passages:
-                # Half answerable, half not, always freshly paired; the rest covers domains, abstracts and figures.
                 fresh = [_fresh_pair(passages, i % 2 == 0) for i in range(2 * n_abstain)]
                 batch += [r for r in fresh if r]
             elif n_abstain:
                 batch += random.choices(abstain_rows, k=n_abstain)
-            batch += random.choices(other_rows if passages and other_rows else pdf_rows, k=max(0, batch_size - len(batch)))
+            if deep_rows:
+                batch += random.choices(deep_rows, k=n_deep)
+            rem = max(0, batch_size - len(batch))
+            if rem:
+                pool = other_rows if (passages and other_rows) else pdf_rows
+                batch += random.choices(pool, k=rem)
         else:
             batch = random.choices(train_rows, k=min(batch_size, len(train_rows)))
-        src_t, dec_t, tgt_t, img_t, fig_y, dom_y = _make_seq_batch(batch, tok, cfg, data_dir, dom_to_id, device)
-        opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
-            probs, fig_logits, dom_logits, ans_logit = net(src_t, dec_t, images=img_t)
+        src_t, dec_t, tgt_t, img_t, fig_y, dom_y, rel_y, ev_y = _make_seq_batch(
+            batch, tok, cfg, data_dir, dom_to_id, device, fixed_pad=tpu
+        )
+        with torch.amp.autocast("cuda", enabled=use_cuda_amp):
+            probs, fig_logits, dom_logits, ans_logit, rel_logits, ev_logit = net(src_t, dec_t, images=img_t, return_research=True)
             # Mean per row, then over rows: a short refusal weighs as much as a long answer.
             nll = F.nll_loss(torch.log(probs.clamp(min=1e-9)).transpose(1, 2), tgt_t, ignore_index=mdl.PAD_ID, reduction="none")
             weight = tgt_t.ne(mdl.PAD_ID).float()
@@ -246,17 +300,34 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
             if asked.any():
                 answerable = torch.tensor([float(r["task"] == "qa") for r in batch], device=device)
                 loss = loss + 0.5 * F.binary_cross_entropy_with_logits(ans_logit[asked], answerable[asked])
+            if (rel_y != -100).any():
+                loss = loss + 0.25 * F.cross_entropy(rel_logits, rel_y, ignore_index=-100)
+            has_ev = ev_y >= 0.0
+            if has_ev.any():
+                loss = loss + 0.20 * F.binary_cross_entropy_with_logits(ev_logit[has_ev], ev_y[has_ev])
             if ret_rows:
                 rb = random.choices(ret_rows, k=min(batch_size, len(ret_rows)))
-                q_ids, p_ids = _make_ret_batch(rb, tok, cfg, device)
+                q_ids, p_ids = _make_ret_batch(rb, tok, cfg, device, fixed_pad=tpu)
                 sim = (net.embed_text(q_ids) @ net.embed_text(p_ids).T) * 14.0
                 loss = loss + 0.25 * F.cross_entropy(sim, torch.arange(len(rb), device=device))
-        scaler.scale(loss).backward()
-        scaler.unscale_(opt)
-        nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-        scaler.step(opt)
-        scaler.update()
-        sched.step()
+        scaled_loss = loss / grad_accum
+        if use_cuda_amp:
+            scaler.scale(scaled_loss).backward()
+        else:
+            scaled_loss.backward()
+        if step % grad_accum == 0 or step == steps:
+            if use_cuda_amp:
+                scaler.unscale_(opt)
+            nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            if xm is not None:
+                xm.optimizer_step(opt)
+            elif use_cuda_amp:
+                scaler.step(opt)
+                scaler.update()
+            else:
+                opt.step()
+            opt.zero_grad(set_to_none=True)
+            sched.step()
         if step == 1 or step % max(25, steps // 10) == 0 or step == steps:
             print(f"step {step}/{steps} | loss={loss.item():.4f}")
 
@@ -288,6 +359,7 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
             "score_before": score_before,
             "score_after": score_after,
             "promoted": promoted,
+            "has_research_heads": True,
         },
     }
     out = Path(out)
@@ -304,8 +376,19 @@ if __name__ == "__main__":
     p.add_argument("--data", default="dataset.zip", help="dataset.zip or extracted folder")
     p.add_argument("--resume", default=None, help="previous pagelvo_model.pt to expand and continue from")
     p.add_argument("--out", default="pagelvo_model.pt", help="output checkpoint path")
-    p.add_argument("--stage", type=int, default=None, help="override architecture stage (0..4)")
+    p.add_argument("--stage", type=int, default=None, help="override architecture stage (0..5)")
     p.add_argument("--steps", type=int, default=None, help="override training steps")
+    p.add_argument("--grad-accum", type=int, default=1, help="gradient accumulation steps")
+    p.add_argument("--tpu", action="store_true", help="use torch_xla TPU with fixed-shape padding")
     p.add_argument("--seed", type=int, default=7, help="random seed")
     args = p.parse_args()
-    train(args.data, out=args.out, resume=args.resume, stage_override=args.stage, steps_override=args.steps, seed=args.seed)
+    train(
+        args.data,
+        out=args.out,
+        resume=args.resume,
+        stage_override=args.stage,
+        steps_override=args.steps,
+        seed=args.seed,
+        grad_accum=args.grad_accum,
+        tpu=args.tpu,
+    )

@@ -2,7 +2,7 @@
 
 *Built by Raithymon.*
 
-A pure Python/PyTorch codebase trained **100% from scratch** on your local CUDA GPU or Kaggle free GPU T4 (no UI, no Ollama, no external pretrained models).
+A pure Python/PyTorch codebase trained **100% from scratch** on your local CUDA GPU or Kaggle free GPU T4 (no Ollama, no external pretrained models).
 
 At **Stage 0 (Seed)**, Pagelvo knows only its name (**Pagelvo**), its creator (**Built by Raithymon**), its purpose, and the core skills needed to perform its tasks. As PDFs are ingested and evaluated, Pagelvo expands its local domain model, BPE subword vocabulary, Transformer width (`d_model`), depth, and total parameters.
 
@@ -70,14 +70,34 @@ python train.py --data dataset.zip --resume pagelvo_model.pt --out pagelvo_model
 
 `pdfs/` is gitignored so private PDFs never reach GitHub. On Kaggle, attach them as a dataset containing a `pdfs/` folder.
 
-### 4. Query & Study Diagrams Locally
+### 4. Query, Study Diagrams & Deep Research Locally
 Place `pagelvo_model.pt` in `library/pagelvo_model.pt` (or project root):
 
 ```bash
 python brain.py study
+python brain.py sections
+python brain.py deep "jailbreak defenses"
 python brain.py ask "Who built you?"
 python brain.py ask "How does the buck converter regulate voltage?"
 ```
+
+### 5. Use It in the Browser
+`ui.py` puts all of this on one local page and needs no extra packages:
+
+```bash
+python ui.py                              # http://127.0.0.1:7860
+python ui.py --host 0.0.0.0 --port 8000   # reachable from other machines: there is no password
+```
+
+- **Ask** what something is, how it works or why, about one diagram ("Explain Figure 1"), a whole paper ("Summarise this paper", "Evaluate this paper") or two things side by side. Follow up with "Why?", "Tell me more" or "Explain it more simply".
+- **Attach a PDF** with the + button or drop it on the page. Pagelvo reads it with its figures and answers about it.
+- **Check every statement:** a number opens the passage it comes from in the panel on the right, with the sentence marked.
+- **Come back to a chat:** they are kept in `library/chats.db`. Ctrl+Shift+O starts a new one, Ctrl+Shift+S opens and closes the sidebar.
+- **Research, Upload & Library, Evaluation:** compare papers or draft a design plan, learn PDFs or a reading list, correct domains, and follow the evaluation history.
+
+Uploaded PDFs are kept in `library/uploads/`, which is gitignored with the rest of `library/`.
+
+The answers are put together by `explain.py` from sentences of your papers, with a page behind each of them. The network ranks those sentences by meaning; it does not write new ones. What the papers do not say is refused.
 
 ## Growth Ladder
 
@@ -88,15 +108,19 @@ python brain.py ask "How does the buck converter regulate voltage?"
 | 2 · Apprentice | 5+ PDFs, 30+ pages, eval ≥ 45% | Up to 8,000 vocab + weights | `d_model=256`, 4+4 layers, vocab `6,144` (~11M params) |
 | 3 · Researcher | 20+ PDFs, 150+ pages, eval ≥ 55% | Up to 24,000 bigrams + weights | `d_model=384`, 6+6 layers, vocab `12,288` (~30M params) |
 | 4 · Specialist | 50+ PDFs, 400+ pages, eval ≥ 65% | Up to 60,000 bigrams + weights | `d_model=512`, 8+8 layers, vocab `20,480` (~66M params) |
+| 5 · DeepResearch | 50+ PDFs, 400+ pages, eval ≥ 70% | Up to 60,000 bigrams + weights | `d_model=512`, 8+8 layers, `max_len=512`, vocab `24,576`, relation & evidence heads |
 
 ## Files
 
 | File | Role |
 |---|---|
-| `model.py` | From-scratch `PagelvoNet` (multimodal Transformer + pointer-copy + vision patches), `PagelvoTokenizer`, and `grow_from()` |
-| `train.py` | Standalone CUDA / Kaggle T4 trainer with before/after exam and checkpoint growth |
-| `train_on_kaggle.ipynb` | Kaggle GPU T4 notebook for GitHub-synced or zip-based training |
+| `model.py` | From-scratch `PagelvoNet` (multimodal Transformer + pointer-copy + vision patches + relation/evidence heads), `PagelvoTokenizer`, and `grow_from()` |
+| `deep_research.py` | 5-step cross-document deep research: chapter/section notes, topic matching, agreement/conflict/evidence evaluation, and testable candidate hypotheses |
+| `train.py` | Standalone CUDA / Kaggle T4 / Colab GPU & TPU trainer with before/after exam and checkpoint growth |
+| `train_on_kaggle.ipynb` | Kaggle GPU T4 & Google Colab notebook for GitHub-synced or zip-based training |
 | `brain.py` | Seed identity/skills, SQLite + FTS5 + dense memory, checkpoint runtime, evaluation, CLI |
+| `explain.py` | Works out what a question asks for and explains it from the papers: definition, how it works, the diagram, why it matters, limits |
+| `ui.py` | Local web page and JSON API on top of `brain.py`, standard library only |
 | `domain.py` | Evaluation-gated TF-IDF + LogisticRegression domain model |
 | `reader.py` | PDF parsing into sections, passages, tables, and cropped figures (with RapidOCR for scans) |
 | `make_dataset.py` | Exports `dataset.zip` (`manifest.json`, `corpus.txt`, `train.jsonl`, `val.jsonl`, `retrieval.jsonl`) |
