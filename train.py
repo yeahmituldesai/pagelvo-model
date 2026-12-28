@@ -37,16 +37,22 @@ FIG_TO_ID = {t: i for i, t in enumerate(mdl.FIGURE_TYPES)}
 REL_TO_ID = {t: i for i, t in enumerate(mdl.RELATION_TYPES)}
 
 
-def _stratified_val(rows, limit=48):
-    """Pick an evaluation subset balanced across all tasks instead of slicing a shuffled list."""
+def _stratified_val(rows, limit=64, min_gate=12):
+    """Pick an evaluation subset across all tasks while keeping enough qa/abstain rows for stable gate checks."""
     by_task = defaultdict(list)
     for r in rows:
         by_task[r["task"]].append(r)
-    picked, idx = [], 0
+    picked, used = [], set()
+    for gate_task in ("qa", "abstain"):
+        for idx, r in enumerate(by_task.get(gate_task, [])[:min_gate]):
+            picked.append(r)
+            used.add((gate_task, idx))
+    idx = 0
     while len(picked) < limit and any(idx < len(v) for v in by_task.values()):
         for k in sorted(by_task):
-            if idx < len(by_task[k]):
+            if idx < len(by_task[k]) and (k, idx) not in used:
                 picked.append(by_task[k][idx])
+                used.add((k, idx))
                 if len(picked) >= limit:
                     break
         idx += 1
@@ -239,7 +245,7 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
         net = mdl.PagelvoNet(cfg, tok.vocab_size, max(2, len(domains))).to(device)
         print(f"Initialized PagelvoNet from scratch: {net.param_count():,} params (Stage {cfg['stage']}: {cfg['stage_name']}, device={device})")
 
-    questions = _stratified_val(val_rows, limit=48)
+    questions = _stratified_val(val_rows, limit=64, min_gate=12)
     _, score_before, id_before = evaluate_exam(net, tok, cfg, data_dir, device, questions)
     print("Exam before:", {k: round(v, 3) for k, v in score_before.items()})
 
@@ -260,9 +266,9 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
     deep_rows = [r for r in train_rows if r["task"] in deep_tasks]
     pdf_rows = [r for r in train_rows if r["task"] not in ("seed", "abstain")]
     other_rows = [r for r in pdf_rows if r["task"] not in ({"qa"} | deep_tasks)]
-    n_seed = max(1, round(batch_size * 0.2)) if pdf_rows and seed_rows else 0
-    n_abstain = max(1, round(batch_size * 0.2)) if n_seed and abstain_rows else 0
-    n_deep = max(1, round(batch_size * 0.25)) if n_seed and deep_rows else 0
+    n_seed = max(1, batch_size // 6) if pdf_rows and seed_rows else 0
+    n_abstain = max(1, batch_size // 5) if n_seed and abstain_rows else 0
+    n_deep = max(1, batch_size // 4) if n_seed and deep_rows else 0
     grad_accum = max(1, int(grad_accum))
 
     net.train()
@@ -366,7 +372,7 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
     if not promoted and resume and out.exists() and out.resolve() == Path(resume).resolve():
         out = out.with_suffix(".hold.pt")  # never overwrite the good checkpoint we resumed from with a worse one
     torch.save(ckpt, out)
-    Path("training_report.json").write_text(json.dumps(ckpt["meta"], indent=2))
+    (out.parent / "training_report.json").write_text(json.dumps(ckpt["meta"], indent=2))
     print(f"Saved {out} ({out.stat().st_size / 1e6:.2f} MB, {net.param_count():,} params)")
     return ckpt["meta"]
 
