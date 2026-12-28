@@ -8,6 +8,7 @@ import json
 import math
 import random
 import re
+import shutil
 import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -268,6 +269,7 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
     other_rows = [r for r in pdf_rows if r["task"] not in ({"qa"} | deep_tasks)]
     n_seed = max(1, batch_size // 6) if pdf_rows and seed_rows else 0
     n_abstain = max(1, batch_size // 5) if n_seed and abstain_rows else 0
+    n_extra_abstain = max(1, batch_size // 8) if n_seed and abstain_rows else 0
     n_deep = max(1, batch_size // 4) if n_seed and deep_rows else 0
     grad_accum = max(1, int(grad_accum))
 
@@ -279,8 +281,9 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
             if passages:
                 fresh = [_fresh_pair(passages, i % 2 == 0) for i in range(2 * n_abstain)]
                 batch += [r for r in fresh if r]
+                batch += random.choices(abstain_rows, k=n_extra_abstain)
             elif n_abstain:
-                batch += random.choices(abstain_rows, k=n_abstain)
+                batch += random.choices(abstain_rows, k=n_abstain + n_extra_abstain)
             if deep_rows:
                 batch += random.choices(deep_rows, k=n_deep)
             rem = max(0, batch_size - len(batch))
@@ -372,7 +375,12 @@ def train(data_path, out="pagelvo_model.pt", resume=None, stage_override=None, s
     if not promoted and resume and out.exists() and out.resolve() == Path(resume).resolve():
         out = out.with_suffix(".hold.pt")  # never overwrite the good checkpoint we resumed from with a worse one
     torch.save(ckpt, out)
-    (out.parent / "training_report.json").write_text(json.dumps(ckpt["meta"], indent=2))
+    report_path = out.parent / "training_report.json"
+    report_path.write_text(json.dumps(ckpt["meta"], indent=2))
+    kw = Path("/kaggle/working")
+    if kw.exists() and out.resolve().parent != kw.resolve():
+        shutil.copy2(out, kw / out.name)
+        shutil.copy2(report_path, kw / "training_report.json")
     print(f"Saved {out} ({out.stat().st_size / 1e6:.2f} MB, {net.param_count():,} params)")
     return ckpt["meta"]
 
