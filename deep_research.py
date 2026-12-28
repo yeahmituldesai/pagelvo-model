@@ -259,13 +259,16 @@ def _load_section_notes(lib, docs):
         return []
     marks = ",".join("?" * len(docs))
     rows = lib.rows(
-        f"select s.*, d.title, d.domain from section_notes s join docs d on d.id=s.doc where s.doc in ({marks}) order by s.doc, s.page_start, s.id",
+        f"select s.*, d.title, d.domain, d.published_year, d.published_at, coalesce(d.source_type, 'paper') source_type "
+        f"from section_notes s join docs d on d.id=s.doc where s.doc in ({marks}) order by s.doc, s.page_start, s.id",
         *docs,
     )
     for r in rows:
         r["diagrams"] = json.loads(r["diagrams"] or "[]")
         r["keywords"] = json.loads(r["keywords"] or "[]")
         r["_vec"] = np.frombuffer(r["vec"], dtype=np.float32) if r["vec"] else None
+        if r["source_type"] == "live_news":
+            r["evidence_score"] = min(float(r["evidence_score"] or 0.3), 0.50)
     return rows
 
 
@@ -506,13 +509,10 @@ def synthesize_hypotheses(lib, target, matches, evaluations, user_notes, max_ide
     return ideas
 
 
-def run_deep_research(lib, target=None, limit=8, top_pairs=5, docs=None):
-    """Run all 5 steps of deep cross-document research and return a structured, cited report."""
-    papers, notes, matches = match_sections(lib, target=target, limit=limit, top_pairs=top_pairs, docs=docs)
-    user_notes = lib.rows("select id, doc, page, section, text from items where kind='note' order by id desc limit 4")
-
-    sources = []
-    source_idx = {}
+def _format_matches_and_ideas(lib, target, matches, user_notes, sources=None, source_idx=None):
+    """Shared formatter turning matched pairs into cited evaluations, candidate ideas, and source list."""
+    sources = [] if sources is None else sources
+    source_idx = {} if source_idx is None else source_idx
 
     def cite_section(sec):
         key = (sec["doc"], sec["section"], sec["page_start"])
@@ -524,6 +524,8 @@ def run_deep_research(lib, target=None, limit=8, top_pairs=5, docs=None):
                 section=sec["section"],
                 page=sec["page_start"],
                 page_end=sec["page_end"],
+                year=sec.get("published_year"),
+                source_type=sec.get("source_type", "paper"),
                 kind="section",
                 text=sec["plain_summary"],
             ))
@@ -540,14 +542,15 @@ def run_deep_research(lib, target=None, limit=8, top_pairs=5, docs=None):
                 section="Your note",
                 page=0,
                 page_end=0,
+                year=None,
+                source_type="note",
                 kind="note",
                 text=note_row["text"],
             ))
             source_idx[key] = len(sources)
         return source_idx[key]
 
-    evaluations = []
-    formatted_matches = []
+    evaluations, formatted_matches = [], []
     for m in matches:
         ia = cite_section(m["a"])
         ib = cite_section(m["b"])
@@ -568,6 +571,7 @@ def run_deep_research(lib, target=None, limit=8, top_pairs=5, docs=None):
             a=dict(
                 cite=ia, doc=m["a"]["doc"], title=m["a"]["title"], section=m["a"]["section"],
                 pages=f"{m['a']['page_start']}" + (f"-{m['a']['page_end']}" if m["a"]["page_end"] != m["a"]["page_start"] else ""),
+                year=m["a"].get("published_year"), source_type=m["a"].get("source_type", "paper"),
                 evidence_score=m["a"]["evidence_score"],
                 plain_summary=m["a"]["plain_summary"],
                 diagrams=m["a"]["diagrams"],
@@ -575,6 +579,7 @@ def run_deep_research(lib, target=None, limit=8, top_pairs=5, docs=None):
             b=dict(
                 cite=ib, doc=m["b"]["doc"], title=m["b"]["title"], section=m["b"]["section"],
                 pages=f"{m['b']['page_start']}" + (f"-{m['b']['page_end']}" if m["b"]["page_end"] != m["b"]["page_start"] else ""),
+                year=m["b"].get("published_year"), source_type=m["b"].get("source_type", "paper"),
                 evidence_score=m["b"]["evidence_score"],
                 plain_summary=m["b"]["plain_summary"],
                 diagrams=m["b"]["diagrams"],
@@ -599,6 +604,14 @@ def run_deep_research(lib, target=None, limit=8, top_pairs=5, docs=None):
             reasoning=sub_idea(idea["reasoning"]),
             how_to_test=sub_idea(idea["how_to_test"]),
         ))
+    return formatted_matches, hypotheses, sources, cite_section
+
+
+def run_deep_research(lib, target=None, limit=8, top_pairs=5, docs=None):
+    """Run all 5 steps of deep cross-document research and return a structured, cited report."""
+    papers, notes, matches = match_sections(lib, target=target, limit=limit, top_pairs=top_pairs, docs=docs)
+    user_notes = lib.rows("select id, doc, page, section, text from items where kind='note' order by id desc limit 4")
+    formatted_matches, hypotheses, sources, _ = _format_matches_and_ideas(lib, target, matches, user_notes)
 
     section_cards = [
         dict(
@@ -626,4 +639,116 @@ def run_deep_research(lib, target=None, limit=8, top_pairs=5, docs=None):
         hypotheses=hypotheses,
         sources=sources,
         disclaimer="Candidate ideas are generated from gaps across your current library and should be verified by your research team.",
+    )
+
+
+def sector_timeline(lib, sector, limit=12, docs=None):
+    """Compare how a sector evolved from Origin -> Modern Today -> Feasible Future across library & live updates."""
+    if docs:
+        marks = ",".join("?" * len(docs))
+        picked = lib.rows(f"select id, title, domain from docs where id in ({marks})", *docs)
+    else:
+        picked = lib._pick_papers(sector, limit=limit)
+    doc_ids = [p["id"] for p in picked]
+    if not doc_ids:
+        return dict(
+            sector=sector, papers=[], year_span="n/a", origin=[], modern=[],
+            evolution=[], future=[], sources=[],
+            disclaimer="No papers or live news found for this sector yet.",
+        )
+
+    marks = ",".join("?" * len(doc_ids))
+    meta_rows = {
+        r["id"]: r
+        for r in lib.rows(
+            f"select id, title, domain, published_year, published_at, coalesce(source_type, 'paper') source_type, added "
+            f"from docs where id in ({marks})",
+            *doc_ids,
+        )
+    }
+    for d in doc_ids:
+        study_sections(lib, doc=d)
+    notes = _load_section_notes(lib, doc_ids)
+    q_terms = {w.lower() for w in CONCEPT_RE.findall(sector) if w.lower() not in STOP_WORDS}
+    by_doc = {}
+    for n in notes:
+        kw = set(n["keywords"]) | {w.lower() for w in CONCEPT_RE.findall(n["section"])}
+        rel = len(q_terms & kw) / max(1, len(q_terms))
+        score = rel + 0.35 * n["evidence_score"] + 0.15 * bool(n["methods"])
+        by_doc.setdefault(n["doc"], []).append((score, n))
+
+    ordered_docs = sorted(
+        meta_rows.values(),
+        key=lambda d: (d["published_year"] or 9999, d["source_type"] == "live_news", d["added"] or 0.0),
+    )
+    years = [d["published_year"] for d in ordered_docs if d["published_year"]]
+    year_span = f"{min(years)}–{max(years)}" if years else "undated"
+
+    split = max(1, len(ordered_docs) // 2) if len(ordered_docs) > 1 else 1
+    origin_docs = ordered_docs[:min(4, split)]
+    modern_docs = ordered_docs[split:][-5:] if len(ordered_docs) > 1 else []
+    # Also ensure any live_paper / live_news docs are visible in modern_docs
+    modern_ids = {d["id"] for d in modern_docs}
+    for d in ordered_docs:
+        if d["source_type"] in ("live_paper", "live_news") and d["id"] not in modern_ids and d not in origin_docs:
+            modern_docs.append(d)
+            modern_ids.add(d["id"])
+
+    # Match sections across eras (Origin vs Modern)
+    origin_secs = [sec for d in origin_docs for _, sec in sorted(by_doc.get(d["id"], []), key=lambda x: -x[0])[:3]]
+    modern_secs = [sec for d in modern_docs for _, sec in sorted(by_doc.get(d["id"], []), key=lambda x: -x[0])[:3]]
+    era_candidates = []
+    for a in origin_secs:
+        for b in modern_secs:
+            if a["doc"] == b["doc"]:
+                continue
+            sim, shared = _section_pair_similarity(a, b)
+            era_candidates.append((sim + 0.15 * len(shared), sim, shared, a, b))
+    era_candidates.sort(key=lambda x: -x[0])
+    era_matches, seen_doc_pairs = [], set()
+    for _, sim, shared, a, b in era_candidates:
+        dp = (a["doc"], b["doc"])
+        if dp in seen_doc_pairs:
+            continue
+        seen_doc_pairs.add(dp)
+        era_matches.append(dict(similarity=sim, shared_concepts=shared[:8], a=a, b=b))
+        if len(era_matches) >= 4:
+            break
+
+    sources, source_idx = [], {}
+    user_notes = lib.rows("select id, doc, page, section, text from items where kind='note' order by id desc limit 4")
+    evolution, future, sources, cite_section = _format_matches_and_ideas(
+        lib, sector, era_matches, user_notes, sources=sources, source_idx=source_idx
+    )
+
+    def summarize_bucket(doc_list):
+        out = []
+        for d in doc_list:
+            cand = sorted(by_doc.get(d["id"], []), key=lambda x: -x[0])
+            if not cand:
+                continue
+            sec = cand[0][1]
+            idx = cite_section(sec)
+            out.append(dict(
+                cite=idx,
+                doc=d["id"],
+                title=d["title"],
+                section=sec["section"],
+                year=d["published_year"] or "n/a",
+                source_type=d["source_type"],
+                summary=_clip(sec["plain_summary"] or sec["methods"] or sec["claims"], 220),
+                limits=_clip(sec["limits"], 180) if sec["limits"] else "",
+            ))
+        return out
+
+    return dict(
+        sector=sector,
+        papers=ordered_docs,
+        year_span=year_span,
+        origin=summarize_bucket(origin_docs),
+        modern=summarize_bucket(modern_docs),
+        evolution=evolution,
+        future=future,
+        sources=sources,
+        disclaimer="Evolution compares earliest vs newest sources in your library; candidate future steps should be verified by your team.",
     )

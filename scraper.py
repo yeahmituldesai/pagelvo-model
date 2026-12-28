@@ -268,3 +268,134 @@ def scrape_web(query_or_url, max_results=3, actor=DEFAULT_ACTOR, timeout=180):
             pdf_links=extract_pdf_links(md, source_url=url),
         ))
     return out
+
+
+def extract_year(text, url="", fallback=None):
+    """Infer publication year (1945..current_year+1) from arXiv URLs/IDs, front-page text, or fallback."""
+    import datetime
+    max_y = datetime.date.today().year + 1
+    arxiv = re.search(r"arxiv\.org/(?:abs|pdf|html)/(\d{2})\d{2}\.\d+|arXiv:(\d{2})\d{2}\.\d+", f"{url} {text or ''}", re.I)
+    if arxiv:
+        yy = int(arxiv.group(1) or arxiv.group(2))
+        return (2000 + yy) if yy <= 35 else (1900 + yy)
+    pub = re.search(
+        r"(?:published|accepted|conference|proceedings|copyright|©|submitted|updated|preprint|volume|vol\.|iclr|neurips|nips|icml|acl|emnlp|cvpr|aaai|usenix|mind)\W{0,25}\b(19[4-9]\d|20[0-2]\d)\b",
+        text or "",
+        re.I,
+    )
+    if pub and int(pub.group(1)) <= max_y:
+        return int(pub.group(1))
+    years = [int(y) for y in re.findall(r"\b(19[4-9]\d|20[0-2]\d)\b", (text or "")[:3000]) if int(y) <= max_y]
+    if years:
+        return max(years)
+    return fallback
+
+
+def fetch_live_sector(sector, max_papers=4, max_news=3):
+    """Fetch recent papers (arXiv + OpenAlex) and modern AI news (Apify, when configured) for a sector."""
+    import datetime
+    import xml.etree.ElementTree as ET
+
+    sector_q = clean_paper_title(sector)
+    current_year = datetime.date.today().year
+    papers, news, seen = [], [], set()
+
+    # 1. Recent arXiv papers sorted by submission date
+    if max_papers > 0:
+        try:
+            r = requests.get(
+                "https://export.arxiv.org/api/query",
+                params={
+                    "search_query": f'all:"{sector_q}"' if " " in sector_q else f"all:{sector_q}",
+                    "sortBy": "submittedDate",
+                    "sortOrder": "descending",
+                    "max_results": max(6, max_papers * 2),
+                },
+                timeout=12,
+            )
+            if r.ok:
+                root = ET.fromstring(r.text)
+                ns = "{http://www.w3.org/2005/Atom}"
+                for e in root.findall(f"{ns}entry"):
+                    title = re.sub(r"\s+", " ", (e.findtext(f"{ns}title") or "")).strip()
+                    eid = (e.findtext(f"{ns}id") or "").strip()
+                    summary = re.sub(r"\s+", " ", (e.findtext(f"{ns}summary") or "")).strip()
+                    published = (e.findtext(f"{ns}published") or "")[:10]
+                    year = int(published[:4]) if published[:4].isdigit() else extract_year(summary, eid, current_year)
+                    if not title or not eid or title.lower() in seen:
+                        continue
+                    seen.add(title.lower())
+                    papers.append(dict(
+                        title=title[:180],
+                        url=eid,
+                        pdf_url=eid.replace("/abs/", "/pdf/") + ".pdf",
+                        summary=summary,
+                        published_at=published or str(year),
+                        published_year=year,
+                        source_type="live_paper",
+                    ))
+                    if len(papers) >= max_papers:
+                        break
+        except Exception:
+            pass
+
+    # 2. Supplement with OpenAlex recent works
+    if len(papers) < max_papers:
+        try:
+            r = requests.get(
+                "https://api.openalex.org/works",
+                params={"search": sector_q, "sort": "publication_date:desc", "per-page": max(5, max_papers * 2)},
+                timeout=12,
+            )
+            if r.ok:
+                for w in r.json().get("results", []):
+                    title = (w.get("title") or "").strip()
+                    if not title or title.lower() in seen:
+                        continue
+                    year = w.get("publication_year") or current_year
+                    pub_date = w.get("publication_date") or str(year)
+                    pdf_u = (w.get("open_access") or {}).get("oa_url") or ((w.get("primary_location") or {}).get("pdf_url"))
+                    url = w.get("id") or pdf_u or ""
+                    if not pdf_u and not url:
+                        continue
+                    seen.add(title.lower())
+                    papers.append(dict(
+                        title=title[:180],
+                        url=url,
+                        pdf_url=pdf_u,
+                        summary="",
+                        published_at=pub_date,
+                        published_year=int(year),
+                        source_type="live_paper",
+                    ))
+                    if len(papers) >= max_papers:
+                        break
+        except Exception:
+            pass
+
+    # 3. Modern AI news / lab releases via Apify when configured
+    if max_news > 0 and get_apify_token():
+        try:
+            pages = scrape_web(f"{sector_q} AI research developments breakthroughs {current_year}", max_results=max_news + 3)
+            for p in pages:
+                if any(h in p["url"].lower() for h in SKIP_HOSTS):
+                    continue
+                if p["title"].lower() in seen or len(p["chunks"]) < 1:
+                    continue
+                seen.add(p["title"].lower())
+                year = extract_year(p["markdown"][:2000], p["url"], current_year)
+                news.append(dict(
+                    title=p["title"][:180],
+                    url=p["url"],
+                    chunks=p["chunks"],
+                    pdf_links=p["pdf_links"],
+                    published_at=str(datetime.date.today()),
+                    published_year=year,
+                    source_type="live_news",
+                ))
+                if len(news) >= max_news:
+                    break
+        except Exception:
+            pass
+
+    return dict(sector=sector_q, papers=papers, news=news)

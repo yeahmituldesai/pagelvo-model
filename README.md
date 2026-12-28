@@ -77,6 +77,8 @@ Place `pagelvo_model.pt` in `library/pagelvo_model.pt` (or project root):
 python brain.py study
 python brain.py sections
 python brain.py deep "jailbreak defenses"
+python brain.py live "transformers" 4
+python brain.py timeline "transformers"
 python brain.py ask "Who built you?"
 python brain.py ask "How does the buck converter regulate voltage?"
 ```

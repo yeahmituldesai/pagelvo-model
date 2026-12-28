@@ -62,6 +62,10 @@ DEEP_RE = re.compile(
     r"form\s+(?:something\s+new|new\s+ideas?)|propose\s+(?:new\s+)?(?:ideas?|hypothes[ie]s))\b",
     re.I,
 )
+TIMELINE_RE = re.compile(
+    r"\b(timeline|evolution|how (?:did|has) .{1,40} evolve|origin to today|from (?:when|where) .{1,30} to today|modern day|feasible in (?:the )?future)\b",
+    re.I,
+)
 # Questions about Pagelvo itself. Narrower than IDENTITY_RE: these skip the library, whose passages would drown them out.
 SELF_RE = re.compile(
     r"\b(who|what) are you\b|\bwho (made|built|created|designed|trained) (you|pagelvo)\b|\bwho am i talking to\b|"
@@ -219,9 +223,33 @@ class Library:
         self.brain = NeuralBrain(self.home)
         self.domains = dom.DomainModel()
         self._vecs = None
+        self._ensure_doc_metadata()
         deep_research.ensure_schema(self)
         self._follow_move()
         self.train_domains()
+
+    def _ensure_doc_metadata(self):
+        """Migrate docs table with publication year/type columns and backfill existing papers once."""
+        cols = {r["name"] for r in self.rows("pragma table_info(docs)")}
+        with self.lock, self.db:
+            for col, typ in (("published_year", "int"), ("published_at", "text"), ("source_type", "text default 'paper'")):
+                if col not in cols:
+                    self.db.execute(f"alter table docs add column {col} {typ}")
+        missing = self.rows("select id, file, title, abstract, added from docs where published_year is null")
+        if missing:
+            import datetime
+            with self.lock, self.db:
+                for d in missing:
+                    p1 = self.rows("select section, text from items where doc=? and page<=2 and kind='text' order by id limit 6", d["id"])
+                    front = " ".join(f"{x['section']} {x['text'][:700]}" for x in p1)
+                    is_url = str(d["file"] or "").startswith(("http://", "https://"))
+                    fallback = datetime.datetime.fromtimestamp(d["added"] or time.time()).year if is_url else None
+                    yr = scraper.extract_year(f"{d['title']} {d['abstract']} {front}", d["file"] or "", fallback=fallback)
+                    stype = "live_news" if is_url else "paper"
+                    self.db.execute(
+                        "update docs set published_year=?, published_at=coalesce(published_at, ?), source_type=coalesce(source_type, ?) where id=?",
+                        (yr, str(yr) if yr else None, stype, d["id"]),
+                    )
 
     def _follow_move(self):
         """Point the stored pictures at the right place when the folder was moved or renamed."""
@@ -244,7 +272,7 @@ class Library:
         self.db.execute("insert into words(rowid,text) values(?,?)", (cur.lastrowid, f"{section} {text}"))
         self._vecs = None
 
-    def learn(self, path, domain=None, parsed=None):
+    def learn(self, path, domain=None, parsed=None, source_type="paper", published_year=None, published_at=None):
         """Read one PDF into memory. Reading the same file twice changes nothing."""
         path = Path(path)
         doc = file_id(path)
@@ -254,15 +282,20 @@ class Library:
                 self.teach_domain(doc, domain)
             return dict(id=doc, title=old[0]["title"], new=False)
         r = parsed or read_pdf(path, self.home / "figures" / doc)
+        front = " ".join(c["text"][:600] for c in r["chunks"][:2])
+        yr = published_year or scraper.extract_year(f"{r['title']} {r['abstract']} {front}", path.name)
+        pub_at = published_at or (str(yr) if yr else None)
         with self.lock, self.db:
-            self.db.execute("insert into docs(id,file,title,abstract,pages,scanned,domain,taught,added) values(?,?,?,?,?,?,?,?,?)",
-                            (doc, path.name, r["title"], r["abstract"], r["pages"], r["scanned"], domain, int(bool(domain)), time.time()))
+            self.db.execute(
+                "insert into docs(id,file,title,abstract,pages,scanned,domain,taught,added,published_year,published_at,source_type) values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (doc, path.name, r["title"], r["abstract"], r["pages"], r["scanned"], domain, int(bool(domain)), time.time(), yr, pub_at, source_type),
+            )
             for c in r["chunks"]:
                 self._add(doc, "text", c["page"], c["page_end"], c["section"], c["text"])
             for f in r["figures"]:
                 self._add(doc, "figure", f["page"], f["page"], "", self._figure_text(f), f["image"], f)
         deep_research.study_sections(self, doc=doc)
-        return dict(id=doc, title=r["title"], new=True, pages=r["pages"], figures=len(r["figures"]), scanned=r["scanned"])
+        return dict(id=doc, title=r["title"], new=True, pages=r["pages"], figures=len(r["figures"]), scanned=r["scanned"], published_year=yr)
 
     def learn_web(self, query_or_url, domain=None, max_results=3, download_pdfs=False):
         """Scrape web pages or search results via Apify and store them into the library."""
@@ -277,13 +310,15 @@ class Library:
                 added.append(dict(id=doc, title=old[0]["title"], url=p["url"], new=False))
                 continue
             chunks = p["chunks"] or [p["markdown"][:1100]]
+            yr = scraper.extract_year(p["markdown"][:2000], p["url"])
             with self.lock, self.db:
                 self.db.execute(
-                    "insert into docs(id,file,title,abstract,pages,scanned,domain,taught,added) values(?,?,?,?,?,?,?,?,?)",
-                    (doc, p["url"], p["title"], chunks[0], len(chunks), 0, domain, int(bool(domain)), time.time()),
+                    "insert into docs(id,file,title,abstract,pages,scanned,domain,taught,added,published_year,published_at,source_type) values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (doc, p["url"], p["title"], chunks[0], len(chunks), 0, domain, int(bool(domain)), time.time(), yr, str(yr) if yr else None, "live_news"),
                 )
                 for idx, ch in enumerate(chunks, 1):
                     self._add(doc, "text", idx, idx, p["url"], ch)
+            deep_research.study_sections(self, doc=doc)
             pdfs_added = []
             if download_pdfs and p["pdf_links"]:
                 pdf_dir = self.home / "web_pdfs"
@@ -738,10 +773,56 @@ class Library:
             return plain(answer or self._seed_answer(growth))
         if growth["docs"] == 0:
             return plain("My library is still empty, so I have nothing to explain yet. Add a PDF with the + button in the browser, or with `python brain.py learn <pdf or folder>`, and ask me again.")
+        if TIMELINE_RE.search(question):
+            return self._ask_timeline(question, docs)
         if DEEP_RE.search(question):
             return self._ask_deep(question, docs)
         r = explain.answer(self, question, docs, before)
         return r | dict(doubts=check(re.sub(r"(?m)^#+ .*$|!\[[^\]]*\]\([^)]*\)", "", r["answer"]), r["sources"]) if r["sources"] and not r["refused"] else [])
+
+    def _ask_timeline(self, question, docs=None):
+        """Answer sector evolution questions (Origin -> Today -> Feasible Future) in chat."""
+        sector = re.sub(
+            r"^(?:please\s+)?(?:show|give|explain|tell me)?\s*(?:the\s+)?(?:timeline|evolution)\s+(?:of|for|on)?\s*",
+            "",
+            question.strip(),
+            flags=re.I,
+        ).strip(" ?.")
+        rep = deep_research.sector_timeline(self, sector=sector or "AI", limit=max(12, len(docs) if docs else 12), docs=docs)
+        lines = [f"Evolution of **{rep['sector']}** across **{len(rep['papers'])} sources** ({rep['year_span']}):"]
+        for heading, bucket in [("### Origin (How it started)", rep["origin"]), ("### Modern day (What today has)", rep["modern"])]:
+            lines.append(f"\n{heading}")
+            for entry in bucket:
+                lines.append(f"- **{entry['title']}** ({entry['year']}, {entry['source_type']}): {entry['summary']} [{entry['cite']}].")
+        if rep["evolution"]:
+            lines.append("\n### How it changed (Origin ↔ Today)")
+            for m in rep["evolution"]:
+                ev = m["evaluation"]
+                lines.append(f"- **{explain.short_name(m['a']['title'])} ({m['a']['year']})** → **{explain.short_name(m['b']['title'])} ({m['b']['year']})**: {ev['stronger_evidence']}")
+                for d in ev["disagreements"][:1]:
+                    lines.append(f"  - Shift / tension: {d}")
+        if rep["future"]:
+            lines.append("\n### Feasible next directions (inference: for team verification)")
+            for h in rep["future"]:
+                lines.append(f"- **{h['title']}:** {h['idea']} *How to test:* {h['how_to_test']}")
+        chat_sources = [
+            dict(
+                id=idx,
+                doc=s["doc"],
+                kind="note" if s["kind"] == "note" else "text",
+                page=s["page"],
+                page_end=s["page_end"],
+                section=s["section"],
+                text=s["text"],
+                image=None,
+                meta={},
+                title=s["title"],
+                domain=s["domain"],
+                score=1.0,
+            )
+            for idx, s in enumerate(rep["sources"], 1)
+        ]
+        return dict(answer="\n".join(lines), sources=chat_sources, figures=[], doubts=[], next=["Explain it more simply"], note=rep["disclaimer"], kind="timeline", refused=False)
 
     def _ask_deep(self, question, docs=None):
         """Run deep cross-document research from chat and return standard ask() payload with [n] citations."""
@@ -799,6 +880,79 @@ class Library:
             with self.lock, self.db:
                 self.db.execute("update docs set digest=? where id=?", (json.dumps(saved), doc))
         return saved["parts"]
+
+    def live_sync(self, sector, max_papers=4, max_news=3, download_pdfs=True, tell=print):
+        """Fetch latest papers and modern AI news for a sector, tag dates/source_type, and index without retraining."""
+        sector_domain = re.sub(r"\s+", "_", sector.strip().lower())[:60] or None
+        tell(f"Fetching live papers & AI news for: {sector}")
+        fetched = scraper.fetch_live_sector(sector, max_papers=max_papers, max_news=max_news)
+        known = [d["title"] for d in self.rows("select title from docs")]
+        pdf_dir = self.home / "web_pdfs" / (sector_domain or "live")
+        papers_added, news_added, skipped, items = 0, 0, 0, []
+
+        for p in fetched["papers"]:
+            if any(scraper.same_title(p["title"], t) for t in known):
+                skipped += 1
+                continue
+            learned = None
+            if download_pdfs and p.get("pdf_url"):
+                fname = scraper.download_pdf(p["pdf_url"], pdf_dir)
+                if fname:
+                    try:
+                        learned = self.learn(
+                            fname,
+                            domain=sector_domain,
+                            source_type="live_paper",
+                            published_year=p["published_year"],
+                            published_at=p["published_at"],
+                        )
+                    except Exception:
+                        fname.unlink(missing_ok=True)
+                        learned = None
+            if learned is None and p.get("summary"):
+                doc = hashlib.sha256(p["url"].encode("utf-8")).hexdigest()[:12]
+                if not self.rows("select id from docs where id=?", doc):
+                    with self.lock, self.db:
+                        self.db.execute(
+                            "insert into docs(id,file,title,abstract,pages,scanned,domain,taught,added,published_year,published_at,source_type) values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (doc, p["url"], p["title"], p["summary"], 1, 0, sector_domain, int(bool(sector_domain)), time.time(), p["published_year"], p["published_at"], "live_paper"),
+                        )
+                        self._add(doc, "text", 1, 1, "Abstract", p["summary"])
+                    deep_research.study_sections(self, doc=doc)
+                    learned = dict(id=doc, title=p["title"], new=True, published_year=p["published_year"])
+            if learned and learned.get("new"):
+                papers_added += 1
+                known.append(learned["title"])
+                items.append(dict(title=learned["title"], year=p["published_year"], source_type="live_paper"))
+                tell(f"[LIVE PAPER {p['published_year']}] {learned['title'][:68]}")
+
+        for n in fetched["news"]:
+            doc = hashlib.sha256(n["url"].encode("utf-8")).hexdigest()[:12]
+            if self.rows("select id from docs where id=?", doc) or any(scraper.same_title(n["title"], t) for t in known):
+                skipped += 1
+                continue
+            chunks = n["chunks"]
+            with self.lock, self.db:
+                self.db.execute(
+                    "insert into docs(id,file,title,abstract,pages,scanned,domain,taught,added,published_year,published_at,source_type) values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (doc, n["url"], n["title"], chunks[0], len(chunks), 0, sector_domain, int(bool(sector_domain)), time.time(), n["published_year"], n["published_at"], "live_news"),
+                )
+                for idx, ch in enumerate(chunks, 1):
+                    self._add(doc, "text", idx, idx, "Live news", ch)
+            deep_research.study_sections(self, doc=doc)
+            news_added += 1
+            known.append(n["title"])
+            items.append(dict(title=n["title"], year=n["published_year"], source_type="live_news"))
+            tell(f"[LIVE NEWS {n['published_year']}] {n['title'][:68]}")
+
+        if papers_added or news_added:
+            self.index()
+            self.train_domains()
+            self.evaluate()
+        return dict(sector=sector, papers_added=papers_added, news_added=news_added, skipped=skipped, items=items)
+
+    def sector_timeline(self, sector, limit=12):
+        return deep_research.sector_timeline(self, sector=sector, limit=limit)
 
     def study_sections(self, doc=None, force=False, tell=lambda i, n, t: None):
         return deep_research.study_sections(self, doc=doc, force=force, tell=tell)
@@ -980,6 +1134,28 @@ if __name__ == "__main__":
             print(f"[{i + 1}] {lib.where(s)}" + (f"  {s['image']}" if s["kind"] == "figure" else ""))
         for s, why in r["doubts"]:
             print(f"CHECK THIS: {s} ({why})")
+    elif cmd == "live":
+        max_p = int(sys.argv[3]) if len(sys.argv) > 3 else 4
+        rep = lib.live_sync(arg or "artificial intelligence", max_papers=max_p, max_news=3)
+        print(f"Live sync ({rep['sector']}): +{rep['papers_added']} papers, +{rep['news_added']} news, {rep['skipped']} skipped")
+    elif cmd == "timeline":
+        rep = lib.sector_timeline(arg or "transformers")
+        print(f"=== Sector Timeline: {rep['sector']} ({rep['year_span']}, {len(rep['papers'])} sources) ===")
+        print("\n1. Origin (How it started):")
+        for e in rep["origin"]:
+            print(f" - [{e['cite']}] {e['title']} ({e['year']}, {e['source_type']}): {e['summary']}")
+        print("\n2. Modern Day (Today):")
+        for e in rep["modern"]:
+            print(f" - [{e['cite']}] {e['title']} ({e['year']}, {e['source_type']}): {e['summary']}")
+        print("\n3. Origin <-> Today Comparison:")
+        for m in rep["evolution"]:
+            print(f" * {m['a']['title']} ({m['a']['year']}) -> {m['b']['title']} ({m['b']['year']}): {m['evaluation']['stronger_evidence']}")
+        print("\n4. Feasible Future Directions:")
+        for h in rep["future"]:
+            print(f" * {h['title']}\n   Idea: {h['idea']}\n   Test: {h['how_to_test']}")
+        print("\nSources:")
+        for i, s in enumerate(rep["sources"], 1):
+            print(f"[{i}] {s['title']} ({s.get('year') or '?'}, {s.get('source_type') or s['kind']}), p. {s['page']}")
     elif cmd == "sections":
         n = lib.study_sections(doc=arg or None, force=True, tell=lambda i, m, t: print(f"[{i + 1}/{m}] {t}"))
         print(f"Studied {n} sections/chapters.")

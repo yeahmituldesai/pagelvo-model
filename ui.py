@@ -383,6 +383,16 @@ class Api:
     def post_deep(self, body):
         return self.lib.deep_research(field(body, "target", 500) or None, limit=number(body, "limit", 4, 12, 8))
 
+    def post_timeline(self, body):
+        return self.lib.sector_timeline(field(body, "sector", 500, "Enter a sector or topic first (e.g. transformers)."), limit=number(body, "limit", 4, 20, 12))
+
+    def post_live(self, body):
+        sector = field(body, "sector", 500) or "artificial intelligence"
+        max_p = number(body, "max_papers", 1, 10, 4)
+        max_n = number(body, "max_news", 0, 8, 3)
+        return self._start("live", f"Syncing live AI papers & news: {sector}",
+                           lambda tell: self.lib.live_sync(sector, max_papers=max_p, max_news=max_n, tell=tell))
+
     def _scope(self, body):
         """The papers a question is limited to: one paper, the ones that were just added, one domain, or None for the whole library."""
         doc, domain = field(body, "doc", 64), field(body, "domain", 120)
@@ -1182,16 +1192,19 @@ dialog::backdrop { background: rgb(9 9 11 / .36); }
         <label><input type="radio" name="mode" value="gaps" checked><span>Patterns &amp; loopholes</span></label>
         <label><input type="radio" name="mode" value="plan"><span>Design plan</span></label>
         <label><input type="radio" name="mode" value="deep"><span>Deep research</span></label>
+        <label><input type="radio" name="mode" value="timeline"><span>Live &amp; Timeline</span></label>
       </div>
       <div class="head"><h1 id="research-title"></h1><p class="lede" id="research-lede"></p></div>
       <form class="bar" id="research">
         <input id="target" maxlength="500" autocomplete="off">
         <select class="ghost" id="limit" aria-label="Number of papers to read"></select>
+        <button type="button" class="plain" id="sync-live" hidden>Sync live updates</button>
         <button class="primary" id="run"></button>
       </form>
       <div class="report" id="report-gaps" aria-live="polite"></div>
       <div class="report" id="report-plan" aria-live="polite" hidden></div>
       <div class="report" id="report-deep" aria-live="polite" hidden></div>
+      <div class="report" id="report-timeline" aria-live="polite" hidden></div>
     </div>
   </section>
 
@@ -1792,6 +1805,7 @@ const MODES = {
   gaps: { title: "Patterns and loopholes", lede: "What the papers in a domain do, and where they say it falls short.", hint: "Domain, topic or question. Leave empty for the whole library", run: "Find patterns", field: "target" },
   plan: { title: "Design plan", lede: "The methods your papers offer for a goal, and the limits you would have to design around.", hint: "What do you want to build or defend?", run: "Draft plan", field: "goal" },
   deep: { title: "Deep cross-document research", lede: "Reads section by section, matches topics across papers and books, compares evidence, and proposes testable ideas.", hint: "Topic, question or domain. Leave empty for the whole library", run: "Run deep research", field: "target" },
+  timeline: { title: "Live sector feed & evolution timeline", lede: "Compares how a sector started, what modern papers and today's AI news show, and what is feasible next.", hint: "Sector or topic (e.g. transformers, jailbreak defenses, interpretability)", run: "Show timeline", field: "sector" },
 };
 function setMode(mode) {
   const m = MODES[S.mode = mode];
@@ -1799,7 +1813,8 @@ function setMode(mode) {
   $("#research-lede").textContent = m.lede;
   $("#target").placeholder = m.hint;
   $("#target").setAttribute("aria-label", m.hint);
-  $("#target").setAttribute("list", mode === "gaps" ? "domain-names" : "");
+  $("#target").setAttribute("list", mode === "gaps" || mode === "timeline" ? "domain-names" : "");
+  $("#sync-live").hidden = mode !== "timeline";
   $("#run").textContent = m.run;
   for (const name in MODES) $("#report-" + name).hidden = name !== mode;
 }
@@ -1807,10 +1822,16 @@ $("#limit").replaceChildren(...[4, 5, 6, 7, 8, 9, 10, 11, 12].map(n => h("option
 for (const radio of $$("input[name=mode]")) radio.addEventListener("change", () => setMode(radio.value));
 setMode("gaps");
 
+$("#sync-live").addEventListener("click", async () => {
+  const sector = $("#target").value.trim() || "artificial intelligence";
+  try { follow(await api("live", { sector, max_papers: 4, max_news: 3 })); }
+  catch (error) { toast(error.message); }
+});
+
 $("#research").addEventListener("submit", async event => {
   event.preventDefault();
   const mode = S.mode, target = $("#target").value.trim(), report = $("#report-" + mode);
-  if (mode === "plan" && !target) { toast("Describe a goal first."); return $("#target").focus(); }
+  if ((mode === "plan" || mode === "timeline") && !target) { toast(`Describe a ${mode === "plan" ? "goal" : "sector"} first.`); return $("#target").focus(); }
   $("#run").disabled = true;
   report.setAttribute("aria-busy", "true");
   if (!report.children.length) report.replaceChildren(h("p", { class: "waiting" }, "Reading and comparing the papers"));
@@ -1850,8 +1871,40 @@ function findings(report, mode, r) {
       return h("li", {}, h("span", { class: "index" }, String(i + 1)), h("div", {},
         doc ? h("button", { type: "button", class: "where", onclick: () => showPaper(doc) }, s.title) : h("span", {}, s.kind === "note" ? "Your own note" : s.title),
         s.section && s.kind === "section" && [", ", h("span", {}, s.section)],
-        s.kind !== "note" && [", ", h("span", { class: "page" }, `p. ${s.page}`)], h("span", { class: "kind" }, ` (${s.kind})`)));
+        s.year && [", ", h("span", {}, String(s.year))],
+        s.kind !== "note" && [", ", h("span", { class: "page" }, `p. ${s.page}`)], h("span", { class: "kind" }, ` (${s.source_type || s.kind})`)));
     }))];
+  if (mode === "timeline") {
+    const eraCard = item => h("div", { class: "deep-card" },
+      h("h3", {}, `${item.title} (${item.year}, ${item.source_type})`),
+      h("p", { class: "deep-meta" }, `Section: ${item.section}`),
+      h("p", {}, ...citeText(`${item.summary} [${item.cite}]`)),
+      item.limits && h("p", {}, h("strong", {}, "Open limit: "), item.limits));
+    return [
+      h("p", { class: "summary" }, `${count(r.papers.length, "source")} across ${r.year_span} for `, h("strong", {}, r.sector)),
+      h("h2", {}, "1. Origin — how it was made"),
+      ...(r.origin.length ? r.origin.map(eraCard) : [h("p", { class: "none" }, "No foundational sources found yet.")]),
+      h("h2", {}, "2. Modern day — what today has"),
+      ...(r.modern.length ? r.modern.map(eraCard) : [h("p", { class: "none" }, "No recent papers or live updates yet. Click 'Sync live updates' to fetch today's papers and news.")]),
+      h("h2", {}, "3. Origin ↔ Today comparison"),
+      ...(r.evolution.length ? r.evolution.map(m => h("div", { class: "deep-card" },
+        h("h3", {}, `${m.a.title.split(":")[0]} (${m.a.year || "?"}) → ${m.b.title.split(":")[0]} (${m.b.year || "?"})`),
+        h("p", { class: "deep-meta" }, `Match ${(m.similarity * 100).toFixed(0)}% · Relation: ${m.evaluation.relation}`),
+        ...m.evaluation.agreements.map(a => h("p", {}, h("strong", {}, "Carried forward: "), ...citeText(a))),
+        ...m.evaluation.disagreements.map(d => h("p", {}, h("strong", {}, "Changed / tension: "), ...citeText(d))),
+        h("p", {}, h("strong", {}, "Stronger evidence: "), ...citeText(m.evaluation.stronger_evidence)),
+      )) : [h("p", { class: "none" }, "Add more foundational and recent sources to compare across eras.")]),
+      h("h2", {}, "4. Feasible future directions"),
+      ...(r.future.length ? r.future.map(idea => h("div", { class: "deep-card" },
+        h("h3", {}, idea.title),
+        h("p", {}, h("strong", {}, "Idea: "), ...citeText(idea.idea)),
+        h("p", {}, h("strong", {}, "Reasoning: "), ...citeText(idea.reasoning)),
+        h("p", {}, h("strong", {}, "How to test: "), ...citeText(idea.how_to_test)),
+      )) : [h("p", { class: "none" }, "No cross-era method + gap bridges found yet.")]),
+      h("p", { class: "hint" }, r.disclaimer),
+      ...refs,
+    ];
+  }
   if (mode === "deep") {
     return [
       h("p", { class: "summary" }, `${count(r.papers.length, "paper")} · ${r.sections_studied} sections studied for `, h("strong", {}, r.scope === "library" ? "the whole library" : r.scope)),
