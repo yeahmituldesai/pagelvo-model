@@ -236,6 +236,43 @@ def extract_paper_queries_from_pdf(pdf_path):
     return list(dict.fromkeys(urls + titles))
 
 
+def extract_queries_from_text(text_path):
+    """Read a .txt/.md/.csv reading list into (domain_or_none, query) pairs.
+
+    Supports optional '[domain]' section headers or 'domain | title_or_url' lines.
+    """
+    marker = r"^\s*(?:\[\d+\]|\d+[.)]|[-*•])\s*"
+    current_domain = None
+    out, seen = [], set()
+    for raw in Path(text_path).read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        hdr = re.match(r"^\[([A-Za-z0-9_ -]{2,50})\]$", line)
+        if hdr:
+            current_domain = re.sub(r"\s+", "_", hdr.group(1).strip().lower())
+            continue
+        line = re.sub(marker, "", line).strip()
+        dom, query = current_domain, line
+        if "|" in line and not line.startswith(("http://", "https://")):
+            left, right = [x.strip() for x in line.split("|", 1)]
+            if left and right and len(left.split()) <= 4:
+                dom = re.sub(r"\s+", "_", left.lower())
+                query = right
+        if query and query.lower() not in seen:
+            seen.add(query.lower())
+            out.append((dom, query))
+    return out
+
+
+def extract_reading_list(path):
+    """Extract (domain_or_none, query) pairs from either a PDF or a text/markdown/CSV list."""
+    p = Path(path)
+    if p.suffix.lower() == ".pdf":
+        return [(None, q) for q in extract_paper_queries_from_pdf(p)]
+    return extract_queries_from_text(p)
+
+
 def scrape_web(query_or_url, max_results=3, actor=DEFAULT_ACTOR, timeout=180):
     """Search or scrape a URL via Apify RAG Web Browser -> list of {url, title, markdown, chunks, pdf_links}."""
     payload = {
