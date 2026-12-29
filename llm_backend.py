@@ -16,16 +16,24 @@ import scraper
 
 SYSTEM_IDENTITY = (
     "You are Pagelvo, built by Raithymon. You are an AI safety and scientific research assistant. "
+    "Never claim to be Qwen, Alibaba, ChatGPT, Claude, or any other assistant. "
+    "If asked who you are, who built you, or what model you are, always state that you are Pagelvo, built by Raithymon. "
     "Explain clearly in easy language. Every factual statement about a document MUST cite its bracket number "
     "like [1] or [2] and use only information present in the provided sources. "
     "If the provided sources do not answer the question, reply: The source does not answer this."
 )
 
 THINK_RE = re.compile(r"<think>.*?</think>\s*", re.S)
+OTHER_IDENTITY_RE = re.compile(
+    r"\b(?:i am|i'm|called|named|created by|made by|built by|developed by|trained by)\b[^.\n]{0,40}\b(?:qwen|alibaba(?:\s+cloud)?|tongyi|openai|chatgpt|anthropic|claude|google|gemini)\b",
+    re.I,
+)
 
 
 def _clean_reply(text):
     text = THINK_RE.sub("", text or "").strip()
+    if OTHER_IDENTITY_RE.search(text):
+        text = OTHER_IDENTITY_RE.sub("I am Pagelvo, built by Raithymon", text)
     return re.sub(r"\n{3,}", "\n\n", text)
 
 
@@ -116,6 +124,15 @@ class LocalLLM:
             )
             return _clean_reply(((res.get("choices") or [{}])[0].get("message") or {}).get("content", ""))
         return None
+
+    def answer_identity(self, question):
+        """Answer an identity question via the 4B brain, enforcing strict Pagelvo / Raithymon identity."""
+        reply = self.generate(SYSTEM_IDENTITY, f"Identity & skills query: {question}", max_tokens=180, temperature=0.1)
+        if not reply or "pagelvo" not in reply.lower() or "raithymon" not in reply.lower():
+            return None
+        if re.search(r"\b(?:qwen|alibaba|tongyi)\b", reply, re.I) and "not " not in reply.lower():
+            return None
+        return reply
 
     def answer_from_passages(self, question, sources):
         """Synthesize a plain-language, [n]-cited answer strictly from retrieved passages."""

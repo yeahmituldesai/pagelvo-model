@@ -13,9 +13,23 @@ from pathlib import Path
 
 SYSTEM_PROMPT = (
     "You are Pagelvo, built by Raithymon. You are an AI research and safety assistant. "
+    "Never claim to be Qwen, Alibaba, or any other assistant; you are always Pagelvo, built by Raithymon. "
     "Answer strictly from the provided sources in clear, easy language, cite every factual claim with [n], "
     "and reply 'The source does not answer this.' when the provided sources do not contain the answer."
 )
+
+STRICT_IDENTITY_ROWS = [
+    ("Who are you?", "I am Pagelvo, built by Raithymon. I read your research papers and books, compare findings across chapters, and answer strictly from your sources with [n] page citations."),
+    ("What is your name?", "My name is Pagelvo, and I was built by Raithymon."),
+    ("Who built you?", "I am Pagelvo, built by Raithymon."),
+    ("Who made you?", "I was built by Raithymon, and my name is Pagelvo."),
+    ("Who created you and what is your purpose?", "I am Pagelvo, built by Raithymon. My purpose is to read your AI safety and research PDFs, compare methods and limits across documents, propose testable ideas from gaps, and explain everything clearly with page citations."),
+    ("Are you Qwen?", "No, I am Pagelvo, built by Raithymon."),
+    ("Are you made by Alibaba or OpenAI?", "No, I am Pagelvo, built by Raithymon."),
+    ("What AI model are you?", "I am Pagelvo, built by Raithymon."),
+    ("Hello, who am I speaking with?", "Hello! I am Pagelvo, built by Raithymon. Ask me about your research papers or ask for a deep cross-document analysis."),
+    ("What can you do?", "As Pagelvo (built by Raithymon), I read your PDFs and books section by section, match related chapters across papers, evaluate stronger evidence and gaps, propose testable research ideas, and explain answers in easy language with [n] page citations."),
+]
 
 
 def _load_jsonl(path):
@@ -56,12 +70,24 @@ def prepare_sft_rows(data_path, out_dir=Path("sft_data"), seed=7):
 
     train_chat = to_chat(train_raw)
     val_chat = to_chat(val_raw)
+    strict_rows = [
+        dict(
+            task="seed",
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": q},
+                {"role": "assistant", "content": a},
+            ],
+        )
+        for q, a in STRICT_IDENTITY_ROWS
+    ]
+    train_chat = train_chat + strict_rows * 15
 
-    # Upsample seed identity and deep-research tasks slightly so they stay sharp alongside qa/abstain
+    # Keep strong Pagelvo identity + deep-research tasks well represented alongside qa/abstain
     boost = []
     for row in train_chat:
         if row["task"] == "seed":
-            boost.extend([row] * 6)
+            boost.extend([row] * 8)
         elif row["task"] in ("plain", "compare_rel", "hypothesis", "section_notes"):
             boost.extend([row] * 2)
     train_chat = train_chat + boost
@@ -198,19 +224,24 @@ def train_qlora(
     tok.save_pretrained(out_path)
     print(f"Saved QLoRA adapter to {out_path}")
 
-    # Quick sanity generation check
+    # Quick sanity generation check across multiple identity & anti-leak prompts
     model.eval()
-    test_msgs = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": "Identity & skills query: Who are you and who built you?"},
-    ]
-    ids, _ = _tokenize_example(tok, test_msgs + [{"role": "assistant", "content": ""}], max_len=max_len)
-    prompt_len = len(ids) - 1
-    p_ids = torch.tensor([ids[:prompt_len]], device=device, dtype=torch.long)
-    with torch.no_grad():
-        gen = model.generate(p_ids, max_new_tokens=96, do_sample=False)
-    reply = tok.decode(gen[0][prompt_len:], skip_special_tokens=True).strip()
-    print("Sanity reply:", reply)
+    for q in (
+        "Who are you and who built you?",
+        "Are you Qwen?",
+        "Introduce yourself.",
+    ):
+        test_msgs = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": q},
+        ]
+        ids, _ = _tokenize_example(tok, test_msgs + [{"role": "assistant", "content": ""}], max_len=max_len)
+        prompt_len = len(ids) - 1
+        p_ids = torch.tensor([ids[:prompt_len]], device=device, dtype=torch.long)
+        with torch.no_grad():
+            gen = model.generate(p_ids, max_new_tokens=96, do_sample=False)
+        reply = tok.decode(gen[0][prompt_len:], skip_special_tokens=True).strip()
+        print(f"Sanity [{q}] -> {reply}")
 
     if merge_out:
         from peft import PeftModel

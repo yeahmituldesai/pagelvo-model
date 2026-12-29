@@ -71,7 +71,8 @@ TIMELINE_RE = re.compile(
 SELF_RE = re.compile(
     r"\b(who|what) are you\b|\bwho (made|built|created|designed|trained) (you|pagelvo)\b|\bwho am i talking to\b|"
     r"\byour (name|creator|maker|purpose|skills|capabilities|abilities)\b|\bintroduce yourself\b|\bwhat (can|do) you do\b|\bhow (can|do) you (help|work)\b|\bwhat can i ask\b|"
-    r"^\W*(are you|help)\b[\w\s]{0,20}\W*$|\bwho is (pagelvo|raithymon)\b",
+    r"^\W*(are you|help)\b[\w\s]{0,20}\W*$|\bwho is (pagelvo|raithymon)\b|"
+    r"\bare you (?:qwen|alibaba|chatgpt|claude|gemini|openai|llama)\b|\bwhat (?:ai\s+|base\s+)?(?:model|assistant|llm|ai)\s+are\s+you\b",
     re.I,
 )
 # The network knows its name and its creator. What it can do for someone takes more than the one sentence it was taught.
@@ -779,7 +780,10 @@ class Library:
             return plain(f"Hello, I am **{NAME}**. I explain what is in your papers, with their diagrams and the page behind every statement. "
                          + (f"Ask me about any of the {growth['docs']} I have read, or add another PDF." if growth["docs"] else "Add a PDF to begin."))
         if SELF_RE.search(question) or (growth["docs"] == 0 and IDENTITY_RE.search(question)):
-            answer = self.brain.generate(f"Identity & skills query: {question}") if self.brain.can_chat() and NAME_RE.search(question) else None
+            if self.llm.available():
+                answer = self.llm.answer_identity(question)
+            else:
+                answer = self.brain.generate(f"Identity & skills query: {question}") if self.brain.can_chat() and NAME_RE.search(question) else None
             return plain(answer or self._seed_answer(growth))
         if growth["docs"] == 0:
             return plain("My library is still empty, so I have nothing to explain yet. Add a PDF with the + button in the browser, or with `python brain.py learn <pdf or folder>`, and ask me again.")
