@@ -460,20 +460,9 @@ def synthesize_hypotheses(lib, target, matches, evaluations, user_notes, max_ide
             method_plain = _clip(explain.plain(src_m["methods"]), 220).rstrip(".")
             gap_plain = _clip(explain.plain(src_g["limits"]), 220).rstrip(".")
 
-            neural_draft = ""
-            if lib.brain.can_chat() and getattr(lib.brain.engine, "has_research_heads", False):
-                prompt = (
-                    f"[1] {src_m['methods'][:420]}\n[2] {src_g['limits'][:420]}\n\n"
-                    f"Question: Propose a new testable research idea bridging [1] and [2] in simple language."
-                )
-                cand = lib.brain.generate(prompt, max_new_tokens=96)
-                if cand and len(cand.split()) >= 8 and "does not answer" not in cand.lower():
-                    neural_draft = cand.strip()
-
             idea_text = (
-                neural_draft
-                or f"Combine the mechanism from {explain.short_name(src_m['title'])} ({src_m['section']}) — {method_plain} [M] — "
-                   f"to directly address the unsolved limitation in {explain.short_name(src_g['title'])} ({src_g['section']}): {gap_plain} [G]."
+                f"Combine the mechanism from {explain.short_name(src_m['title'])} ({src_m['section']}) — {method_plain} [M] — "
+                f"to directly address the unsolved limitation in {explain.short_name(src_g['title'])} ({src_g['section']}): {gap_plain} [G]."
             )
             reasoning = (
                 f"Both sections examine {concept} (similarity {m['similarity']:.2f}), yet {explain.short_name(src_g['title'])} "

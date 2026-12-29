@@ -959,6 +959,7 @@ class Library:
 
     def deep_research(self, target=None, limit=8, top_pairs=5, docs=None):
         return deep_research.run_deep_research(self, target=target, limit=limit, top_pairs=top_pairs, docs=docs)
+
     def _pick_papers(self, target=None, limit=8):
         if target:
             by_dom = self.rows("select id, title, domain from docs where domain=? order by added desc limit ?", target, limit)
@@ -1093,7 +1094,7 @@ def learn_folder(lib, folder, tell=print):
 
 
 if __name__ == "__main__":
-    cmd, arg = (sys.argv + ["status", ""])[1:3] if len(sys.argv) > 1 else ("status", "")
+    cmd, arg = (sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "") if len(sys.argv) > 1 else ("status", "")
     lib = Library()
     if cmd == "learn":
         rep = learn_folder(lib, arg)
