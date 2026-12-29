@@ -117,9 +117,12 @@ The answers are put together by `explain.py` from sentences of your papers, with
 | File | Role |
 |---|---|
 | `model.py` | From-scratch `PagelvoNet` (multimodal Transformer + pointer-copy + vision patches + relation/evidence heads), `PagelvoTokenizer`, and `grow_from()` |
+| `llm_backend.py` | Optional local 4B/8B GGUF connector (`llama-server` / `llama-cpp-python`) with automatic fallback to `PagelvoNet` + `explain.py` |
 | `deep_research.py` | 5-step cross-document deep research: chapter/section notes, topic matching, agreement/conflict/evidence evaluation, and testable candidate hypotheses |
-| `train.py` | Standalone CUDA / Kaggle T4 / Colab GPU & TPU trainer with before/after exam and checkpoint growth |
-| `train_on_kaggle.ipynb` | Kaggle GPU T4 & Google Colab notebook for GitHub-synced or zip-based training |
+| `train.py` | Standalone CUDA / Kaggle T4 / Colab GPU & TPU trainer for `PagelvoNet` |
+| `train_qlora.py` | QLoRA fine-tuner for open-weight 4B/8B models (default `Qwen/Qwen3-4B`, Apache-2.0) on Pagelvo's dataset |
+| `train_on_kaggle.ipynb` | Kaggle GPU T4 & Google Colab notebook for from-scratch `PagelvoNet` |
+| `train_frontier_kaggle.ipynb` | Kaggle GPU T4 & Google Colab notebook for QLoRA fine-tuning + `Q4_K_M` GGUF export |
 | `brain.py` | Seed identity/skills, SQLite + FTS5 + dense memory, checkpoint runtime, evaluation, CLI |
 | `explain.py` | Works out what a question asks for and explains it from the papers: definition, how it works, the diagram, why it matters, limits |
 | `ui.py` | Local web page and JSON API on top of `brain.py`, standard library only |

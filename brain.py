@@ -27,6 +27,7 @@ import numpy as np
 import deep_research
 import domain as dom
 import explain
+import llm_backend
 import model as mdl
 import scraper
 from reader import limit_ocr_threads, read_pdf
@@ -221,6 +222,7 @@ class Library:
                 domain_acc real, retrieval_acc real, combined_score real);
         """)
         self.brain = NeuralBrain(self.home)
+        self.llm = llm_backend.LocalLLM(self.home)
         self.domains = dom.DomainModel()
         self._vecs = None
         self._ensure_doc_metadata()
@@ -786,6 +788,17 @@ class Library:
         if DEEP_RE.search(question):
             return self._ask_deep(question, docs)
         r = explain.answer(self, question, docs, before)
+        if (
+            self.llm.available()
+            and r.get("sources")
+            and not r.get("refused")
+            and r.get("kind") in ("what", "how", "why", "general", "summary", "compare", "results", "limits")
+        ):
+            llm_ans = self.llm.answer_from_passages(question, r["sources"])
+            if llm_ans and "does not answer this" not in llm_ans.lower():
+                llm_doubts = check(re.sub(r"(?m)^#+ .*$|!\[[^\]]*\]\([^)]*\)", "", llm_ans), r["sources"])
+                if not llm_doubts:
+                    r = r | dict(answer=llm_ans, note=(r.get("note") or "Synthesized locally by Pagelvo 4B from the cited pages."))
         return r | dict(doubts=check(re.sub(r"(?m)^#+ .*$|!\[[^\]]*\]\([^)]*\)", "", r["answer"]), r["sources"]) if r["sources"] and not r["refused"] else [])
 
     def _ask_timeline(self, question, docs=None):
@@ -1232,5 +1245,10 @@ if __name__ == "__main__":
         else:
             print(f"Neural checkpoint: not trained yet (Kaggle T4 target for Stage {g['stage']}: ~{g['target_neural_params']:,} params, d_model={g['d_model']}, layers={g['n_enc']}, vocab={g['vocab_cap']:,})")
         print(f"Apify web scraper: {'configured' if scraper.get_apify_token() else 'not configured (set APIFY_API_TOKEN in .env)'}")
+        llm_st = lib.llm.status()
+        if llm_st["available"]:
+            print(f"Frontier LLM ({llm_st['backend']}): {llm_st['model']} at {llm_st['url']}")
+        else:
+            print(f"Frontier LLM: not active (optional: start llama-server on {llm_st['url']})")
         for d in lib.rows("select domain, count(*) n from docs group by domain order by n desc"):
             print(f"  {d['domain']}: {d['n']}")

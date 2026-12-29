@@ -428,6 +428,13 @@ def evaluate_match(lib, match):
     if not a["results"] and not b["results"]:
         gaps.append(f"Neither {a['section']} [A] nor {b['section']} [B] reports quantitative benchmark numbers on {', '.join(match['shared_concepts'][:3]) or 'this subtopic'}.")
 
+    llm_ev = lib.llm.evaluate_sections(a, b, topic=", ".join(match["shared_concepts"][:4])) if getattr(lib, "llm", None) and lib.llm.available() else None
+    if llm_ev:
+        agreements = llm_ev["agreements"] or agreements
+        disagreements = llm_ev["disagreements"] or disagreements
+        stronger = llm_ev["stronger_evidence"] or stronger
+        gaps = llm_ev["uncovered_gaps"] or gaps
+
     return dict(
         relation=(neural_rel["label"] if neural_rel else ("complementary" if gaps else "agree")),
         relation_probs=(neural_rel["probs"] if neural_rel else None),
@@ -460,19 +467,26 @@ def synthesize_hypotheses(lib, target, matches, evaluations, user_notes, max_ide
             method_plain = _clip(explain.plain(src_m["methods"]), 220).rstrip(".")
             gap_plain = _clip(explain.plain(src_g["limits"]), 220).rstrip(".")
 
-            idea_text = (
-                f"Combine the mechanism from {explain.short_name(src_m['title'])} ({src_m['section']}) — {method_plain} [M] — "
-                f"to directly address the unsolved limitation in {explain.short_name(src_g['title'])} ({src_g['section']}): {gap_plain} [G]."
-            )
-            reasoning = (
-                f"Both sections examine {concept} (similarity {m['similarity']:.2f}), yet {explain.short_name(src_g['title'])} "
-                f"leaves this failure mode open [G] while {explain.short_name(src_m['title'])} demonstrates a concrete mechanism [M]."
-            )
-            test_plan = (
-                f"Reproduce the failure/limit setting from {explain.short_name(src_g['title'])} ({src_g['section']}, p. {src_g['page_start']}) as the baseline [G], "
-                f"apply the method from {explain.short_name(src_m['title'])} ({src_m['section']}, p. {src_m['page_start']}) [M], "
-                f"and measure whether the targeted metric improves without degrading core utility."
-            )
+            llm_idea = lib.llm.propose_hypothesis(src_m, src_g, m["shared_concepts"], target=target) if getattr(lib, "llm", None) and lib.llm.available() else None
+            if llm_idea:
+                ensure_cite = lambda txt, tag: txt if re.search(r"\[[MG]\]", txt) else f"{txt.rstrip('.')} {tag}."
+                idea_text = ensure_cite(llm_idea["idea"], "[M][G]")
+                reasoning = ensure_cite(llm_idea["reasoning"] or f"Bridges {explain.short_name(src_m['title'])} [M] with {explain.short_name(src_g['title'])} [G].", "[M][G]")
+                test_plan = ensure_cite(llm_idea["how_to_test"], "[G][M]")
+            else:
+                idea_text = (
+                    f"Combine the mechanism from {explain.short_name(src_m['title'])} ({src_m['section']}) — {method_plain} [M] — "
+                    f"to directly address the unsolved limitation in {explain.short_name(src_g['title'])} ({src_g['section']}): {gap_plain} [G]."
+                )
+                reasoning = (
+                    f"Both sections examine {concept} (similarity {m['similarity']:.2f}), yet {explain.short_name(src_g['title'])} "
+                    f"leaves this failure mode open [G] while {explain.short_name(src_m['title'])} demonstrates a concrete mechanism [M]."
+                )
+                test_plan = (
+                    f"Reproduce the failure/limit setting from {explain.short_name(src_g['title'])} ({src_g['section']}, p. {src_g['page_start']}) as the baseline [G], "
+                    f"apply the method from {explain.short_name(src_m['title'])} ({src_m['section']}, p. {src_m['page_start']}) [M], "
+                    f"and measure whether the targeted metric improves without degrading core utility."
+                )
             ideas.append(dict(
                 title=f"Bridge {explain.short_name(src_m['title'])} ({src_m['section']}) → {explain.short_name(src_g['title'])} ({src_g['section']})",
                 idea=idea_text,
